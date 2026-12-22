@@ -132,6 +132,16 @@ class RETFoundLoRAEncoder(nn.Module):
             nn.Linear(feat_dim, out_dim),
             nn.LayerNorm(out_dim),
         )
+        self.register_buffer(
+            "imagenet_mean",
+            torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "imagenet_std",
+            torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
 
     @staticmethod
     def _load_retfound_weights(
@@ -170,9 +180,12 @@ class RETFoundLoRAEncoder(nn.Module):
         return len(load_res.missing_keys), len(load_res.unexpected_keys)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Resize to `(self.img_size, self.img_size)` if needed and return `(cls_embed, patch_tokens)`."""
+        """Resize to `(self.img_size, self.img_size)`, apply ImageNet norm, and return `(cls, tokens)`."""
         if x.shape[-2:] != (self.img_size, self.img_size):
             x = F.interpolate(x, size=(self.img_size, self.img_size), mode="bilinear", align_corners=False)
+
+        # Applied AFTER PhaseAT converts x' back to RGB [0, 1]
+        x = (x - self.imagenet_mean.to(dtype=x.dtype)) / self.imagenet_std.to(dtype=x.dtype)
 
         if self.use_stub:
             feats = self.backbone.forward_features(x)

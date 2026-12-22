@@ -15,7 +15,8 @@ def compute_dr_metrics(probs: np.ndarray, y_true: np.ndarray, pred_grades: np.nd
     else:
         pred_grades = np.asarray(pred_grades, dtype=np.int64)
 
-    qwk = float(cohen_kappa_score(y_true, pred_grades, weights="quadratic"))
+    qwk_raw = cohen_kappa_score(y_true, pred_grades, weights="quadratic", labels=[0, 1, 2, 3, 4])
+    qwk = 0.0 if np.isnan(qwk_raw) else float(qwk_raw)
     macro_f1 = float(f1_score(y_true, pred_grades, average="macro", zero_division=0))
     severe_err = float((np.abs(pred_grades - y_true) > 1).mean())
 

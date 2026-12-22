@@ -53,3 +53,22 @@ def test_phase_at_gradients_finite():
 
     assert torch.isfinite(total)
     assert rgb.grad is not None and torch.isfinite(rgb.grad).all()
+
+
+def test_phase_at_frozen_backbone_and_fp16_input():
+    torch.manual_seed(2)
+    # Simulate frozen backbone (all model params frozen) + float16 input
+    net = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.Linear(3 * 64 * 64, 4))
+    for p in net.parameters():
+        p.requires_grad = False
+
+    rgb_fp16 = torch.rand(2, 3, 64, 64, dtype=torch.float16)
+    targets = torch.tensor([0, 2], dtype=torch.long)
+
+    def _loss_fn(x: torch.Tensor) -> torch.Tensor:
+        return corn_loss(net(x.float()), targets)
+
+    rgb_adv, delta = generate_phase_adversarial(rgb_fp16, _loss_fn, epsilon=0.15, steps=1)
+    assert rgb_adv.dtype == torch.float16
+    assert float(delta.abs().max()) > 0.0, "delta must be non-zero even when backbone weights are frozen"
+    assert torch.isfinite(rgb_adv).all()
