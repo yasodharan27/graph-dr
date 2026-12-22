@@ -1,16 +1,40 @@
 """RETFound ViT-Large/16 semantic stream with PEFT LoRA & gradient checkpointing.
 
 T4 16 GB VRAM safe:
-  - Freezes base MAE fundus weights
-  - Applies LoRA (`r=8` or `16`, `lora_alpha=16`, target modules `qkv`, `proj`)
+  - Loads official MAE fundus weights (`YukunZhou/RETFound_mae_natureCFP` / `RETFound_cfp_weights.pth`)
+  - Resizes semantic input to `img_size` (default 224x224; supports bicubic `pos_embed`
+    interpolation if testing 384x384 later) while keeping 512x512 for LW-Net & vessel_to_graph
+  - Freezes base weights, applies LoRA (`r=8` or `16`, `lora_alpha=16`, target modules `qkv`, `proj`)
   - Enables gradient checkpointing
   - Projects patch tokens + CLS embedding to `embed_dim=256`
 """
 
 from __future__ import annotations
 
+import math
+import os
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
+
+def interpolate_pos_embed(pos_embed: torch.Tensor, target_num_patches: int) -> torch.Tensor:
+    """Bicubic interpolation of ViT `pos_embed` when `img_size != 224` (e.g. 384x384)."""
+    cls_tok = pos_embed[:, :1, :]
+    patch_pos = pos_embed[:, 1:, :]
+    orig_n = patch_pos.shape[1]
+    if orig_n == target_num_patches:
+        return pos_embed
+
+    orig_size = int(math.isqrt(orig_n))
+    new_size = int(math.isqrt(target_num_patches))
+    dim = patch_pos.shape[-1]
+
+    patch_pos = patch_pos.reshape(1, orig_size, orig_size, dim).permute(0, 3, 1, 2)
+    patch_pos = F.interpolate(patch_pos.float(), size=(new_size, new_size), mode="bicubic", align_corners=False)
+    patch_pos = patch_pos.permute(0, 2, 3, 1).reshape(1, new_size * new_size, dim).to(pos_embed.dtype)
+    return torch.cat([cls_tok, patch_pos], dim=1)
 
 
 class TinyStubViT(nn.Module):
@@ -44,6 +68,7 @@ class RETFoundLoRAEncoder(nn.Module):
         self,
         backbone_name: str = "vit_large_patch16_224",
         pretrained_hf_repo: str | None = "YukunZhou/RETFound_mae_natureCFP",
+        img_size: int = 224,
         out_dim: int = 256,
         lora_r: int = 8,
         lora_alpha: int = 16,
@@ -51,20 +76,27 @@ class RETFoundLoRAEncoder(nn.Module):
         target_modules: tuple[str, ...] = ("qkv", "proj"),
         grad_checkpointing: bool = True,
         use_stub: bool = False,
-        stub_img_size: int = 224,
+        hf_token: str | None = None,
     ):
         super().__init__()
         self.use_stub = use_stub
+        self.img_size = int(img_size)
+
         if use_stub:
-            self.backbone = TinyStubViT(img_size=stub_img_size, embed_dim=64)
+            self.backbone = TinyStubViT(img_size=self.img_size, embed_dim=64)
             feat_dim = self.backbone.embed_dim
         else:
             import timm
             from peft import LoraConfig, get_peft_model
 
-            backbone = timm.create_model(backbone_name, pretrained=False, num_classes=0)
+            backbone = timm.create_model(
+                backbone_name,
+                pretrained=False,
+                num_classes=0,
+                img_size=self.img_size,
+            )
             if pretrained_hf_repo:
-                self._load_retfound_weights(backbone, pretrained_hf_repo)
+                self._load_retfound_weights(backbone, pretrained_hf_repo, token=hf_token)
 
             for p in backbone.parameters():
                 p.requires_grad = False
@@ -93,16 +125,30 @@ class RETFoundLoRAEncoder(nn.Module):
         )
 
     @staticmethod
-    def _load_retfound_weights(backbone: nn.Module, repo_id: str) -> None:
+    def _load_retfound_weights(backbone: nn.Module, repo_id: str, token: str | None = None) -> None:
         from huggingface_hub import hf_hub_download
 
-        ckpt_path = hf_hub_download(repo_id=repo_id, filename="RETFound_cfp_weights.pth")
+        tok = token or os.environ.get("HF_TOKEN")
+        ckpt_path = hf_hub_download(
+            repo_id=repo_id,
+            filename="RETFound_cfp_weights.pth",
+            token=tok,
+        )
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         state = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else ckpt
+
+        # Bicubic pos_embed interpolation if img_size != 224
+        if "pos_embed" in state and hasattr(backbone, "pos_embed"):
+            target_patches = backbone.pos_embed.shape[1] - 1
+            state["pos_embed"] = interpolate_pos_embed(state["pos_embed"], target_patches)
+
         backbone.load_state_dict(state, strict=False)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns `(cls_embed: (B, out_dim), patch_tokens: (B, N_patches, out_dim))`."""
+        """Resize to `(self.img_size, self.img_size)` if needed and return `(cls_embed, patch_tokens)`."""
+        if x.shape[-2:] != (self.img_size, self.img_size):
+            x = F.interpolate(x, size=(self.img_size, self.img_size), mode="bilinear", align_corners=False)
+
         if self.use_stub:
             feats = self.backbone.forward_features(x)
         else:

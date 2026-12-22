@@ -32,6 +32,7 @@ vessel_graph:
 semantic_stream:
   backbone: "vit_large_patch16_224"
   retfound_hf_repo: "YukunZhou/RETFound_mae_natureCFP"
+  img_size: 224
   lora_r: 8
   lora_alpha: 16
   lora_dropout: 0.05

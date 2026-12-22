@@ -135,3 +135,162 @@ def build_joint_epoch_indices(
     combined = np.concatenate([sampled_aptos, sampled_eyepacs])
     rng.shuffle(combined)
     return combined
+
+
+def _find_image_file(root: Path, stem_or_name: str) -> Path | None:
+    p = root / stem_or_name
+    if p.is_file():
+        return p
+    for ext in (".png", ".jpg", ".jpeg", ".tif", ".tiff"):
+        cand = root / f"{stem_or_name}{ext}"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def discover_raw_dataset_rows(dataset_name: str, raw_dir: str | Path) -> pd.DataFrame:
+    """Discover raw images and labels from Drive `raw/` directories without touching `processed/`."""
+    raw_path = Path(raw_dir)
+    parts_lower = [part.lower() for part in raw_path.parts]
+    if "processed" in parts_lower or "raw" not in parts_lower:
+        raise ValueError(f"Dataset path {raw_dir!r} must point to a `raw/` directory, never `processed/`.")
+
+    ds = dataset_name.strip().lower()
+    rows: list[dict] = []
+    if not raw_path.exists():
+        return pd.DataFrame(columns=MANIFEST_COLUMNS)
+
+    if ds == "ddr":
+        label_file = raw_path / "DR_grading" / "test.txt"
+        img_dir = raw_path / "DR_grading" / "test"
+        if label_file.exists() and img_dir.exists():
+            with open(label_file, encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    name, lbl_str = line.split()
+                    lbl = int(lbl_str)
+                    if lbl == 5:  # DDR ungradable
+                        continue
+                    img_p = _find_image_file(img_dir, name)
+                    if img_p is not None:
+                        rows.append({
+                            "image_id": f"ddr_{Path(name).stem}",
+                            "dataset": "ddr",
+                            "split": "test",
+                            "raw_path": str(img_p),
+                            "grade": lbl,
+                            "patient_id": f"ddr_{Path(name).stem}",
+                            "camera_family": "ddr",
+                        })
+    elif ds == "aptos2019":
+        csv_p = raw_path / "train.csv"
+        img_dir = raw_path / "train_images" if (raw_path / "train_images").is_dir() else raw_path
+        if csv_p.exists():
+            df_csv = pd.read_csv(csv_p)
+            for _, r in df_csv.iterrows():
+                img_id = str(r["id_code"]).strip()
+                img_p = _find_image_file(img_dir, img_id)
+                if img_p is not None:
+                    rows.append({
+                        "image_id": f"aptos_{img_id}",
+                        "dataset": "aptos2019",
+                        "split": "train",
+                        "raw_path": str(img_p),
+                        "grade": int(r["diagnosis"]),
+                        "patient_id": f"aptos_{img_id}",
+                        "camera_family": "aptos2019",
+                    })
+    elif ds == "eyepacs":
+        csv_p = raw_path / "trainLabels.csv"
+        if not csv_p.exists():
+            csv_p = raw_path / "labels.csv"
+        img_dir = raw_path / "train" if (raw_path / "train").is_dir() else raw_path
+        if csv_p.exists():
+            df_csv = pd.read_csv(csv_p)
+            for _, r in df_csv.iterrows():
+                img_id = str(r["image"]).strip()
+                img_p = _find_image_file(img_dir, img_id)
+                if img_p is not None:
+                    pid = img_id.split("_")[0]
+                    rows.append({
+                        "image_id": f"eyepacs_{img_id}",
+                        "dataset": "eyepacs",
+                        "split": "train",
+                        "raw_path": str(img_p),
+                        "grade": int(r["level"]),
+                        "patient_id": f"eyepacs_{pid}",
+                        "camera_family": "eyepacs",
+                    })
+    elif ds == "idrid":
+        for sub_csv, sub_img in (
+            ("2. Groundtruths/b. IDRiD_Disease Grading_Testing Labels.csv", "1. Original Images/b. Testing Set"),
+            ("labels.csv", ""),
+        ):
+            csv_p = raw_path / sub_csv
+            img_dir = raw_path / sub_img if sub_img else raw_path
+            if csv_p.exists():
+                df_csv = pd.read_csv(csv_p)
+                for _, r in df_csv.iterrows():
+                    img_id = str(r["Image name"]).strip()
+                    img_p = _find_image_file(img_dir, img_id)
+                    if img_p is not None:
+                        rows.append({
+                            "image_id": f"idrid_{img_id}",
+                            "dataset": "idrid",
+                            "split": "test",
+                            "raw_path": str(img_p),
+                            "grade": int(r["Retinopathy grade"]),
+                            "patient_id": f"idrid_{img_id}",
+                            "camera_family": "idrid_kovacs",
+                        })
+                break
+    elif ds == "messidor2":
+        csv_p = raw_path / "messidor_data.csv"
+        if not csv_p.exists():
+            csv_p = raw_path / "labels.csv"
+        img_dir = raw_path / "IMAGES" if (raw_path / "IMAGES").is_dir() else raw_path
+        if csv_p.exists():
+            df_csv = pd.read_csv(csv_p)
+            id_col = "image_id" if "image_id" in df_csv.columns else df_csv.columns[0]
+            g_col = "adjudicated_dr_grade" if "adjudicated_dr_grade" in df_csv.columns else df_csv.columns[1]
+            for _, r in df_csv.iterrows():
+                img_id = str(r[id_col]).strip()
+                img_p = _find_image_file(img_dir, img_id)
+                if img_p is not None:
+                    rows.append({
+                        "image_id": f"messidor2_{Path(img_id).stem}",
+                        "dataset": "messidor2",
+                        "split": "quarantined_test",
+                        "raw_path": str(img_p),
+                        "grade": int(r[g_col]),
+                        "patient_id": f"messidor2_{Path(img_id).stem}",
+                        "camera_family": "messidor2",
+                    })
+
+    if not rows:
+        return pd.DataFrame(columns=MANIFEST_COLUMNS)
+    df_out = pd.DataFrame(rows)
+    for col in MANIFEST_COLUMNS:
+        if col not in df_out.columns:
+            df_out[col] = np.nan if col.startswith("prob_") else None
+    return df_out[MANIFEST_COLUMNS]
+
+
+def build_master_manifest(paths_obj, seed: int = 42, val_frac: float = 0.2) -> pd.DataFrame:
+    """Build and save `master_manifest.parquet` from configured `raw_datasets`."""
+    dfs = []
+    for ds_name, raw_dir in paths_obj.raw_datasets.items():
+        df_ds = discover_raw_dataset_rows(ds_name, raw_dir)
+        if df_ds.empty:
+            continue
+        if ds_name in ("aptos2019", "eyepacs"):
+            rng = np.random.default_rng(seed)
+            uniq_p = df_ds["patient_id"].unique()
+            val_p = set(rng.choice(uniq_p, size=max(1, int(len(uniq_p) * val_frac)), replace=False))
+            df_ds["split"] = np.where(df_ds["patient_id"].isin(val_p), "val", "train")
+        dfs.append(df_ds)
+
+    full = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame(columns=MANIFEST_COLUMNS)
+    save_manifest(full, paths_obj.master_manifest_path)
+    return full

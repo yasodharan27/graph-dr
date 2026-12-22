@@ -15,6 +15,7 @@ paths:
   raw_datasets:
     aptos2019: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/APTOS2019/raw"
     eyepacs: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/EyePACS/raw"
+    ddr: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/DDR/raw"
     idrid: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/IDRiD/raw"
     messidor2: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/Messidor2/raw"
 

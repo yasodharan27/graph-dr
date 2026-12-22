@@ -10,5 +10,5 @@ pillow>=10.0
 torch-geometric>=2.4
 timm>=0.9
 peft>=0.10
-huggingface-hub>=0.21
+huggingface_hub>=0.21
 tqdm>=4.65
