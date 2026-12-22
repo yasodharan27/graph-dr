@@ -1,0 +1,12 @@
+{
+  "current_stage": "00_iqa",
+  "stages": {
+    "00_iqa": {"status": "pending", "last_commit": "ced52b5", "attempts": 0, "last_error_summary": null, "key_metrics": {}, "updated_at": null},
+    "00b_smoke": {"status": "pending", "last_commit": "ced52b5", "attempts": 0, "last_error_summary": null, "key_metrics": {}, "updated_at": null},
+    "01_vessels": {"status": "pending", "last_commit": "ced52b5", "attempts": 0, "last_error_summary": null, "key_metrics": {}, "updated_at": null},
+    "02_graphs": {"status": "pending", "last_commit": "ced52b5", "attempts": 0, "last_error_summary": null, "key_metrics": {}, "updated_at": null},
+    "03_train_A1_to_A4": {"status": "pending", "last_commit": "ced52b5", "attempts": 0, "last_error_summary": null, "key_metrics": {}, "updated_at": null},
+    "04_certify_eval": {"status": "pending", "last_commit": "ced52b5", "attempts": 0, "last_error_summary": null, "key_metrics": {}, "updated_at": null},
+    "05_messidor2_final_once": {"status": "pending", "last_commit": "ced52b5", "attempts": 0, "last_error_summary": null, "key_metrics": {}, "updated_at": null}
+  }
+}

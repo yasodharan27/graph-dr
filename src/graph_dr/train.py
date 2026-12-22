@@ -23,6 +23,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset, Subset
 
 from graph_dr.eval.metrics import compute_dr_metrics
+from graph_dr.frontend.preprocess import ShardFrameReader
 from graph_dr.fusion_head.corn_head import (
     PREREGISTERED_CLASS_WEIGHTS,
     corn_loss,
@@ -31,7 +32,13 @@ from graph_dr.fusion_head.corn_head import (
 from graph_dr.fusion_head.cross_modal import CrossModalFusion, GraphDRModel
 from graph_dr.graph_stream.gat_encoder import VascularGATEncoder
 from graph_dr.graph_stream.vessel_to_graph import dummy_graph
-from graph_dr.ops.colab_runner import GraphDRPaths, run_job_queue
+from graph_dr.ops.colab_runner import (
+    GraphDRPaths,
+    classify_error,
+    load_runtime_overrides,
+    record_oom_override,
+    run_job_queue,
+)
 from graph_dr.ops.manifests import (
     assert_no_quarantined,
     build_joint_epoch_indices,
@@ -71,12 +78,14 @@ class GraphDRDataset(Dataset):
         preprocessed_dir: str | Path | None = None,
         graph_lookup: dict[str, Any] | None = None,
         img_size: int = 224,
+        shard_reader: ShardFrameReader | None = None,
     ):
         assert_no_quarantined(df, context="GraphDRDataset")
         self.df = df.reset_index(drop=True)
         self.preprocessed_dir = Path(preprocessed_dir) if preprocessed_dir else None
         self.graph_lookup = graph_lookup or {}
         self.img_size = img_size
+        self.shard_reader = shard_reader
 
     def __len__(self) -> int:
         return len(self.df)
@@ -86,23 +95,33 @@ class GraphDRDataset(Dataset):
         img_id = str(row["image_id"])
         grade = int(row["grade"])
 
-        img_path = None
-        if self.preprocessed_dir is not None:
-            cand = self.preprocessed_dir / f"{img_id}.png"
-            if cand.exists():
-                img_path = cand
-        if img_path is None and "raw_path" in row and pd.notna(row["raw_path"]):
-            p = Path(str(row["raw_path"]))
-            if p.exists():
-                img_path = p
-
-        if img_path is not None:
-            bgr = cv2.imread(str(img_path))
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            rgb = cv2.resize(rgb, (self.img_size, self.img_size), interpolation=cv2.INTER_AREA)
-            img_t = torch.from_numpy(rgb).permute(2, 0, 1).float() / 255.0
+        if (
+            self.shard_reader is not None
+            and row.get("source_kind") == "crop_npy_shard"
+            and pd.notna(row.get("shard_path"))
+        ):
+            rgb_f = self.shard_reader.read_frame_rgb01(str(row["shard_path"]), int(row["shard_index"]))
+            if rgb_f.shape[:2] != (self.img_size, self.img_size):
+                rgb_f = cv2.resize(rgb_f, (self.img_size, self.img_size), interpolation=cv2.INTER_AREA)
+            img_t = torch.from_numpy(rgb_f).permute(2, 0, 1).float()
         else:
-            img_t = torch.zeros((3, self.img_size, self.img_size), dtype=torch.float32)
+            img_path = None
+            if self.preprocessed_dir is not None:
+                cand = self.preprocessed_dir / f"{img_id}.png"
+                if cand.exists():
+                    img_path = cand
+            if img_path is None and "raw_path" in row and pd.notna(row["raw_path"]):
+                p = Path(str(row["raw_path"]))
+                if p.exists():
+                    img_path = p
+
+            if img_path is not None:
+                bgr = cv2.imread(str(img_path))
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                rgb = cv2.resize(rgb, (self.img_size, self.img_size), interpolation=cv2.INTER_AREA)
+                img_t = torch.from_numpy(rgb).permute(2, 0, 1).float() / 255.0
+            else:
+                img_t = torch.zeros((3, self.img_size, self.img_size), dtype=torch.float32)
 
         g = self.graph_lookup.get(img_id) or dummy_graph(image_id=img_id)
         return img_t, g, grade, img_id
@@ -248,17 +267,20 @@ def train_one_run(
 
     graph_lookup = load_graph_lookup(paths.graph_cache) if ab_cfg["use_graph"] else {}
     img_size = int(exp["semantic_stream"].get("img_size", 224))
-    train_ds = GraphDRDataset(train_df, paths.preprocessed_cache, graph_lookup, img_size=img_size)
+    shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2)
+    train_ds = GraphDRDataset(train_df, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader)
 
     aptos_val_df = val_df[val_df["dataset"].str.lower() == "aptos2019"].reset_index(drop=True)
     eyepacs_val_df = val_df[val_df["dataset"].str.lower() == "eyepacs"].reset_index(drop=True)
 
-    bs = int(tr_cfg["batch_size"])
-    nw = 0 if use_stub else int(tr_cfg.get("num_workers", 2))
+    overrides = load_runtime_overrides(paths.logs)
+    bs = int(overrides.get("batch_size", tr_cfg["batch_size"]))
+    accum = int(overrides.get("grad_accum_steps", tr_cfg["grad_accum_steps"]))
+    nw = 0  # ShardFrameReader manages bounded local shard cache safely in-process
     val_loaders = {}
     for name, df_sub in (("aptos2019", aptos_val_df), ("eyepacs", eyepacs_val_df)):
         if not df_sub.empty:
-            ds_sub = GraphDRDataset(df_sub, paths.preprocessed_cache, graph_lookup, img_size=img_size)
+            ds_sub = GraphDRDataset(df_sub, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader)
             val_loaders[name] = DataLoader(ds_sub, batch_size=bs, shuffle=False, num_workers=nw, collate_fn=collate_graph_dr_batch)
 
     model = build_model_from_config(cfg, ablation, use_stub=use_stub).to(device)
@@ -296,7 +318,6 @@ def train_one_run(
         print(f"[train] Resumed {ablation} seed={seed} from epoch {start_epoch} (best_qwk={best_qwk:.4f})")
 
     total_epochs = max_epochs if max_epochs is not None else int(tr_cfg["epochs"])
-    accum = int(tr_cfg["grad_accum_steps"])
     class_weights = tuple(tr_cfg.get("corn_class_weights", PREREGISTERED_CLASS_WEIGHTS))
     use_phase_at = bool(ab_cfg["use_phase_at"])
     ratio_a = int(exp["datasets"]["joint_sampling_ratio"]["aptos2019"])

@@ -8,9 +8,33 @@ from scipy.stats import binom
 
 from graph_dr.certification.ltt_gate import apply_gate, select_threshold, threshold_grid
 
+ALLOWED_MONDRIAN_TIERS = frozenset({"Good", "Usable"})
+
+
+def filter_allowed_quality_tiers(
+    quality_tiers: np.ndarray,
+    allowed_tiers: tuple[str, ...] = ("Good", "Usable"),
+) -> tuple[np.ndarray, dict[str, int]]:
+    """Keep only `Good` / `Usable` rows for Mondrian calibration and log excluded counts."""
+    tiers_arr = np.asarray(quality_tiers, dtype=str)
+    allowed_set = set(allowed_tiers)
+    keep_mask = np.array([t in allowed_set for t in tiers_arr], dtype=bool)
+    excluded_counts = {
+        "Reject": int((tiers_arr == "Reject").sum()),
+        "pending_raw_iqa": int((tiers_arr == "pending_raw_iqa").sum()),
+        "other_excluded": int((~keep_mask & (tiers_arr != "Reject") & (tiers_arr != "pending_raw_iqa")).sum()),
+    }
+    print(
+        f"[mondrian] Kept {int(keep_mask.sum())}/{len(tiers_arr)} rows "
+        f"(excluded Reject={excluded_counts['Reject']}, "
+        f"pending_raw_iqa={excluded_counts['pending_raw_iqa']}, "
+        f"other={excluded_counts['other_excluded']})."
+    )
+    return keep_mask, excluded_counts
+
 
 def make_subgroup_keys(quality_tiers: np.ndarray, datasets: np.ndarray) -> np.ndarray:
-    """Combine `quality_tier` (Good/Usable) and `dataset` into Mondrian cell labels."""
+    """Combine `quality_tier` (Good/Usable) and `dataset` / `camera_family` into Mondrian cell labels."""
     return np.array([f"{q}|{d}" for q, d in zip(quality_tiers, datasets)])
 
 

@@ -5,19 +5,27 @@
 paths:
   drive_root: "/content/drive/MyDrive/GraphDR"
   local_root: "/content/graph_dr_work"
+  local_tmp_shards: "/content/tmp_shards"
+  local_ddr_raw: "/content/ddr_raw"
 
   # Read-only references from the old DiabeticRetinopathy project
   old_dr_drive_root: "/content/drive/MyDrive/DiabeticRetinopathy"
   iqa_model_path: "/content/drive/MyDrive/DiabeticRetinopathy/exported_models/IQA/best_model.keras"
   vessel_model_path: "/content/drive/MyDrive/DiabeticRetinopathy/exported_models/VesselSegmentation/best_model.pth"
 
-  # Read-only raw datasets (must always point to raw/, never processed/)
-  raw_datasets:
-    aptos2019: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/APTOS2019/raw"
-    eyepacs: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/EyePACS/raw"
-    ddr: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/DDR/raw"
-    idrid: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/IDRiD/raw"
-    messidor2: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/Messidor2/raw"
+  # Sharded/archived read-only assets (avoids Drive FUSE stat() timeouts on 35k loose files)
+  eyepacs_shards_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/EyePACS/processed/adaptation_frames_crop_v1"
+  eyepacs_labels_csv: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/EyePACS/raw/trainLabels.csv"
+  aptos_shards_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/APTOS2019/processed/frames_crop_v1"
+  aptos_raw_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/APTOS2019/raw"
+  ddr_tar_path: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/DDR/grading_test_v1/ddr_grading_test_3725.tar"
+  ddr_audit_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/DDR/grading_test_v1/audit"
+  ddr_raw_fallback_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/DDR/raw"
+  idrid_raw_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/IDRiD/grading/raw"
+  eyeq_root: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/EyeQ"
+
+  # Quarantined Messidor-2 (NEVER accessed in stages 00-04)
+  messidor2_dir: "/content/drive/MyDrive/GraphDR/datasets/Messidor2"
 
   # New GraphDR writable subfolders (created under drive_root)
   manifests_dir: "manifests"

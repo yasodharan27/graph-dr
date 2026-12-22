@@ -1,41 +1,58 @@
-"""Deterministic fundus preprocessing ported from DiabeticRetinopathy.
+"""Deterministic fundus preprocessing & ShardFrameReader for `crop-frames-v1` `.npy` shards.
 
-Pipeline:
-  1. Assert input path points to `raw/` and NEVER `processed/` (especially IDRiD).
-  2. Fundus crop: grey > 12, > 2% lit pixels per row/col, min box 10%, resize 512x512.
-  3. Gamma Correction (gamma = 1.2) via 256-entry LUT.
-  4. LAB L-channel CLAHE (8x8 tile grid, clip limit 2.0).
+Verified against `crop_frames.py` in DiabeticRetinopathy:
+  - Shards are `float16`, shape `(N, 512, 512, 3)`, pixel range `[0.0, 1.0]`, channel order `RGB`.
+  - Preprocessing pipeline for raw images (`DDR`, `IDRiD`, `Messidor-2`):
+    1. Assert input path points to `raw/` (or local extracted `ddr_raw`) and NEVER `processed/`.
+    2. Fundus crop: grey > 12, > 2% lit pixels per row/col, min box 10%, resize 512x512.
+    3. Gamma Correction (gamma = 1.2) via 256-entry LUT.
+    4. LAB L-channel CLAHE (8x8 tile grid, clip limit 2.0).
 """
 
 from __future__ import annotations
 
 import os
+import shutil
+import tarfile
+import time
+from collections import OrderedDict
 from pathlib import Path
-from typing import Tuple
+from typing import Callable, Tuple, TypeVar
 
 import cv2
 import numpy as np
 
+T = TypeVar("T")
+
 
 class PreprocessingPathError(ValueError):
-    """Raised when an input image path violates the `raw/`-only invariant."""
+    """Raised when an input violates `raw/`-only or no-double-preprocessing invariants."""
+
+
+def retry_io(fn: Callable[[], T], max_attempts: int = 5, base_delay: float = 1.0) -> T:
+    """Retry transient Drive FUSE `OSError`s with exponential backoff."""
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except OSError:
+            if attempt == max_attempts - 1:
+                raise
+            time.sleep(base_delay * (2 ** attempt))
+    raise RuntimeError("unreachable")
 
 
 def assert_raw_input_path(input_path: str | Path) -> Path:
-    """Enforce that `input_path` points to a `raw/` directory and NEVER `processed/`.
-
-    Prevents double-preprocessing (e.g. on IDRiD or already-preprocessed caches).
-    """
+    """Enforce that `input_path` points to a `raw/` (or `ddr_raw`) directory and NEVER `processed/`."""
     p = Path(input_path)
     parts_lower = [part.lower() for part in p.parts]
     if "processed" in parts_lower:
         raise PreprocessingPathError(
             f"Refusing to preprocess {input_path!r}: path contains 'processed/'. "
-            "Preprocessing must only run on 'raw/' inputs so it is never applied twice."
+            "Preprocessing must only run on raw inputs so it is never applied twice."
         )
-    if "raw" not in parts_lower:
+    if "raw" not in parts_lower and "ddr_raw" not in parts_lower:
         raise PreprocessingPathError(
-            f"Refusing to preprocess {input_path!r}: path must contain a 'raw/' directory."
+            f"Refusing to preprocess {input_path!r}: path must contain 'raw/' or 'ddr_raw/'."
         )
     return p
 
@@ -72,26 +89,13 @@ def crop_fundus_and_resize(
     min_box_fraction: float = 0.10,
     image_size: int = 512,
 ) -> np.ndarray:
-    """Crop black borders around the fundus disk and resize to `(image_size, image_size)`.
-
-    Rules:
-      - Greyscale mask: `grey > grey_threshold` (default 12).
-      - Keep rows/cols where fraction of lit pixels exceeds `lit_fraction` (default 2%).
-      - If resulting bounding box width or height < `min_box_fraction` of original (default 10%),
-        fall back to full image before resizing to avoid degenerate crops.
-    """
+    """Crop black borders around the fundus disk and resize to `(image_size, image_size)`."""
     h, w = image_bgr.shape[:2]
-    if image_bgr.ndim == 3:
-        grey = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    else:
-        grey = image_bgr
+    grey = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY) if image_bgr.ndim == 3 else image_bgr
 
     lit = grey > grey_threshold
-    row_frac = lit.mean(axis=1)
-    col_frac = lit.mean(axis=0)
-
-    rows = np.flatnonzero(row_frac > lit_fraction)
-    cols = np.flatnonzero(col_frac > lit_fraction)
+    rows = np.flatnonzero(lit.mean(axis=1) > lit_fraction)
+    cols = np.flatnonzero(lit.mean(axis=0) > lit_fraction)
 
     if len(rows) > 0 and len(cols) > 0:
         y0, y1 = int(rows[0]), int(rows[-1]) + 1
@@ -111,8 +115,11 @@ def preprocess_array(
     lit_fraction: float = 0.02,
     min_box_fraction: float = 0.10,
     image_size: int = 512,
+    is_preprocessed: bool = False,
 ) -> np.ndarray:
     """Deterministic preprocessing: Fundus crop + resize(512) -> Gamma(1.2) -> LAB CLAHE(2.0, 8x8)."""
+    if is_preprocessed:
+        raise PreprocessingPathError("Refusing to run Gamma+CLAHE on already preprocessed frame.")
     cropped = crop_fundus_and_resize(
         image_bgr,
         grey_threshold=grey_threshold,
@@ -121,27 +128,105 @@ def preprocess_array(
         image_size=image_size,
     )
     toned = apply_gamma_correction(cropped, gamma=gamma)
-    enhanced = apply_lab_clahe(toned, clip_limit=clip_limit, tile_grid_size=tile_grid_size)
-    return enhanced
+    return apply_lab_clahe(toned, clip_limit=clip_limit, tile_grid_size=tile_grid_size)
 
 
 def preprocess_file(
     input_path: str | Path,
     output_path: str | Path,
+    is_preprocessed: bool = False,
     **kwargs,
 ) -> Path:
     """Read a `raw/` image, preprocess deterministically, and write to `output_path`."""
+    if is_preprocessed:
+        raise PreprocessingPathError("Refusing to preprocess an already preprocessed sample.")
     src = assert_raw_input_path(input_path)
     dst = Path(output_path)
     if os.path.abspath(src) == os.path.abspath(dst):
         raise PreprocessingPathError("Refusing to overwrite raw input image in place.")
 
-    img = cv2.imread(str(src))
+    img = retry_io(lambda: cv2.imread(str(src)))
     if img is None:
         raise ValueError(f"Failed to read image at {src}")
 
-    out = preprocess_array(img, **kwargs)
+    out = preprocess_array(img, is_preprocessed=False, **kwargs)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if not cv2.imwrite(str(dst), out):
         raise IOError(f"Failed to write preprocessed image to {dst}")
     return dst
+
+
+def extract_ddr_tar(tar_path: str | Path, dest_dir: str | Path = "/content/ddr_raw") -> Path:
+    """Copy `ddr_grading_test_3725.tar` once locally and extract it to `dest_dir`."""
+    dest = Path(dest_dir)
+    marker = dest / ".EXTRACTED_OK"
+    if marker.exists():
+        return dest
+
+    dest.mkdir(parents=True, exist_ok=True)
+    local_tar = dest / Path(tar_path).name
+    if not local_tar.exists():
+        retry_io(lambda: shutil.copy2(str(tar_path), str(local_tar)))
+
+    with tarfile.open(local_tar, "r") as tf:
+        tf.extractall(dest)
+
+    try:
+        local_tar.unlink()
+    except OSError:
+        pass
+    marker.write_text("ok", encoding="utf-8")
+    return dest
+
+
+class ShardFrameReader:
+    """Bounded-disk reader for `crop-frames-v1` `.npy` shards (`float16`, `(N, 512, 512, 3)`, RGB `[0, 1]`)."""
+
+    def __init__(self, local_cache_dir: str | Path = "/content/tmp_shards", max_cached_shards: int = 2):
+        self.local_cache_dir = Path(local_cache_dir)
+        self.local_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.max_cached_shards = max(1, int(max_cached_shards))
+        self._cached: OrderedDict[str, tuple[Path, np.ndarray]] = OrderedDict()
+
+    def _get_shard_array(self, shard_path: str | Path) -> np.ndarray:
+        key = str(shard_path)
+        if key in self._cached:
+            self._cached.move_to_end(key)
+            return self._cached[key][1]
+
+        while len(self._cached) >= self.max_cached_shards:
+            _, (old_local, old_arr) = self._cached.popitem(last=False)
+            try:
+                if hasattr(old_arr, "_mmap") and old_arr._mmap is not None:
+                    old_arr._mmap.close()
+            except Exception:
+                pass
+            del old_arr
+            if old_local.exists():
+                try:
+                    old_local.unlink()
+                except OSError:
+                    pass
+
+        src = Path(shard_path)
+        local_file = self.local_cache_dir / f"{src.parent.parent.name}_{src.name}"
+        if not local_file.exists():
+            retry_io(lambda: shutil.copy2(str(src), str(local_file)))
+
+        arr = np.load(local_file, mmap_mode="r")
+        if arr.ndim != 4 or arr.shape[1:] != (512, 512, 3):
+            raise ValueError(f"Unexpected shard shape {arr.shape} in {shard_path}")
+        if arr.dtype not in (np.float16, np.float32):
+            raise ValueError(f"Unexpected shard dtype {arr.dtype} in {shard_path}; expected float16/float32 RGB [0, 1]")
+
+        self._cached[key] = (local_file, arr)
+        return arr
+
+    def read_frame_rgb01(self, shard_path: str | Path, shard_index: int) -> np.ndarray:
+        """Return `(512, 512, 3)` `float32` RGB frame in `[0.0, 1.0]`."""
+        arr = self._get_shard_array(shard_path)
+        frame = np.asarray(arr[int(shard_index)], dtype=np.float32)
+        fmin, fmax = float(frame.min()), float(frame.max())
+        if fmin < -1e-4 or fmax > 1.0 + 1e-4:
+            raise ValueError(f"Shard frame out of [0, 1] range: min={fmin}, max={fmax}")
+        return np.clip(frame, 0.0, 1.0)

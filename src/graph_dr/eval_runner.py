@@ -12,10 +12,11 @@ import torch
 from torch.utils.data import DataLoader
 
 from graph_dr.certification.ltt_gate import ScoreScaler, apply_gate, select_threshold, threshold_grid, validity_check
-from graph_dr.certification.mondrian import evaluate_marginal_vs_mondrian, make_subgroup_keys
+from graph_dr.certification.mondrian import evaluate_marginal_vs_mondrian, filter_allowed_quality_tiers, make_subgroup_keys
 from graph_dr.certification.ordinal_cp import conformal_quantile, evaluate_ocp, mondrian_ocp, ocp_nonconformity_scores
 from graph_dr.eval.metrics import compute_dr_metrics
 from graph_dr.eval.stats import paired_bootstrap_ci
+from graph_dr.frontend.preprocess import ShardFrameReader
 from graph_dr.fusion_head.corn_head import decode_corn_logits
 from graph_dr.ops.colab_runner import GraphDRPaths, get_paths, load_configs
 from graph_dr.ops.manifests import QuarantineViolationError, assert_no_quarantined, load_manifest
@@ -62,10 +63,13 @@ def infer_and_save_npz(
         allow_quarantined=allow_messidor2_final_once,
         caller_context=caller_ctx,
     )
+    if allow_messidor2_final_once and "adjudicated_gradable" in df.columns:
+        df = df[df["adjudicated_gradable"] != 0].reset_index(drop=True)
 
     graph_lookup = load_graph_lookup(paths.graph_cache) if ab_cfg["use_graph"] else {}
     img_size = int(exp["semantic_stream"].get("img_size", 224))
-    ds = GraphDRDataset(df, paths.preprocessed_cache, graph_lookup, img_size=img_size)
+    shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2)
+    ds = GraphDRDataset(df, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader)
     loader = DataLoader(ds, batch_size=int(exp["training"]["batch_size"]), shuffle=False, collate_fn=collate_graph_dr_batch)
 
     logits_list = []
@@ -146,8 +150,9 @@ def run_certification_from_npz(
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = Path(npz_path).stem
 
-    # 1. LTT & Mondrian
+    # 1. LTT & Mondrian (exclude Reject / pending_raw_iqa from Mondrian subgroup calibration)
     ltt_rows, mondrian_frames = [], []
+    keep_m, excl_counts = filter_allowed_quality_tiers(tiers, tuple(cal_cfg["mondrian"]["allowed_tiers"]))
     groups = make_subgroup_keys(tiers, datasets)
     for err_name, err_vec in err_defs.items():
         for alpha in cal_cfg["ltt"]["alphas"]:
@@ -165,16 +170,21 @@ def run_certification_from_npz(
                 )
                 ltt_rows.append({"risk_type": err_name, "alpha": alpha, "delta": delta, **res, **val})
 
-                df_m, summary = evaluate_marginal_vs_mondrian(
-                    s_cal, err_vec[cal_mask], groups[cal_mask],
-                    s_test, err_vec[test_mask], groups[test_mask],
-                    alpha=float(alpha), delta=float(delta), grid=grid,
-                    min_cal_per_group=int(cal_cfg["mondrian"]["min_cal_per_group"]),
-                )
-                df_m["risk_type"] = err_name
-                df_m["marginal_unsafe_cells"] = summary["marginal_unsafe_cells"]
-                df_m["mondrian_unsafe_cells"] = summary["mondrian_unsafe_cells"]
-                mondrian_frames.append(df_m)
+                m_cal = cal_mask & keep_m
+                m_test = test_mask & keep_m
+                if m_cal.any() and m_test.any():
+                    df_m, summary = evaluate_marginal_vs_mondrian(
+                        scaler(scores_raw[m_cal]), err_vec[m_cal], groups[m_cal],
+                        scaler(scores_raw[m_test]), err_vec[m_test], groups[m_test],
+                        alpha=float(alpha), delta=float(delta), grid=grid,
+                        min_cal_per_group=int(cal_cfg["mondrian"]["min_cal_per_group"]),
+                    )
+                    df_m["risk_type"] = err_name
+                    df_m["marginal_unsafe_cells"] = summary["marginal_unsafe_cells"]
+                    df_m["mondrian_unsafe_cells"] = summary["mondrian_unsafe_cells"]
+                    df_m["excluded_reject"] = excl_counts["Reject"]
+                    df_m["excluded_pending_raw_iqa"] = excl_counts["pending_raw_iqa"]
+                    mondrian_frames.append(df_m)
 
     ltt_csv = out_dir / f"{stem}_ltt.csv"
     pd.DataFrame(ltt_rows).to_csv(ltt_csv, index=False)

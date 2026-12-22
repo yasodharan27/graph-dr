@@ -1,10 +1,4 @@
-"""Colab session setup, multi-account job locking, and resumable job queue.
-
-Ported and refactored from MedGate's `colab.py` and `lock.py` with:
-- 15-minute stale-lock timeout
-- 3-second race-condition confirmation wait
-- `status` | `continue_next` | `continue_run` job queue execution
-"""
+"""Colab session setup, multi-account job locking, self-healing retries, and concise status logging."""
 
 from __future__ import annotations
 
@@ -12,8 +6,11 @@ import json
 import os
 import platform
 import posixpath
+import re
 import socket
+import subprocess
 import time
+import traceback
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,16 +46,153 @@ def _write_json(path: str | Path, payload: Any) -> None:
     os.replace(tmp, path)
 
 
+def _redact_secrets(text: str) -> str:
+    """Redact GitHub/HF tokens from error logs."""
+    text = re.sub(r"x-access-token:[^@\s]+", "x-access-token:***", text)
+    text = re.sub(r"hf_[A-Za-z0-9]{10,}", "hf_***", text)
+    text = re.sub(r"ghp_[A-Za-z0-9]{10,}", "ghp_***", text)
+    return text
+
+
+def classify_error(exc: BaseException) -> str:
+    """Classify an exception into autopilot triage categories."""
+    msg = str(exc).lower()
+    if "out of memory" in msg or type(exc).__name__ == "OutOfMemoryError":
+        return "cuda_oom"
+    if isinstance(exc, (OSError, TimeoutError)) and ("errno 5" in msg or "input/output error" in msg or "timed out" in msg or isinstance(exc, TimeoutError)):
+        return "transient_io"
+    if any(k in msg for k in ("hf_token", "github_token", "401", "unauthorized", "authentication")):
+        return "auth_required"
+    if "nan" in msg or "inf" in msg:
+        return "numerical_nan"
+    if isinstance(exc, (FileNotFoundError, KeyError, ValueError)):
+        return "path_or_schema"
+    if isinstance(exc, OSError):
+        return "transient_io"
+    return "path_or_schema"
+
+
+def load_runtime_overrides(logs_dir: str | Path) -> dict[str, Any]:
+    return _read_json(os.path.join(logs_dir, "runtime_overrides.json"), {}) or {}
+
+
+def record_oom_override(logs_dir: str | Path, batch_size: int, grad_accum_steps: int) -> dict[str, Any]:
+    """Halve batch_size and double grad_accum_steps on CUDA OOM, persisting to runtime_overrides.json."""
+    new_bs = max(1, int(batch_size) // 2)
+    new_accum = int(grad_accum_steps) * 2
+    override = {
+        "batch_size": new_bs,
+        "grad_accum_steps": new_accum,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "reason": "cuda_oom",
+    }
+    _write_json(os.path.join(logs_dir, "runtime_overrides.json"), override)
+    print(f"[oom-recovery] Halved batch_size {batch_size} -> {new_bs}, doubled grad_accum {grad_accum_steps} -> {new_accum}")
+    return override
+
+
+def _git_short_hash() -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=3)
+        if r.returncode == 0:
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def update_pipeline_state(
+    state_path: str | Path,
+    stage: str,
+    status: str,
+    commit_hash: str | None = None,
+    error_summary: str | None = None,
+    key_metrics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Update stage status inside `PIPELINE_STATE.json`."""
+    state = _read_json(state_path, {"stages": {}}) or {"stages": {}}
+    stages = state.setdefault("stages", {})
+    prev = stages.get(stage, {"attempts": 0})
+    attempts = int(prev.get("attempts", 0)) + (1 if status == "running" else 0)
+    stages[stage] = {
+        "status": status,
+        "last_commit": commit_hash or _git_short_hash(),
+        "attempts": attempts,
+        "last_error_summary": error_summary,
+        "key_metrics": key_metrics if key_metrics is not None else prev.get("key_metrics", {}),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    state["current_stage"] = stage
+    _write_json(state_path, state)
+    return state
+
+
+def write_status_files(
+    logs_dir: str | Path,
+    stage: str,
+    state_dict: dict[str, Any] | None = None,
+    locks_dir: str | Path | None = None,
+    extra_lines: list[str] | None = None,
+    error_tb: str | None = None,
+) -> None:
+    """Write concise `STATUS.md` (<= 25 lines), `latest_error.log` (<= 60 lines), and `PIPELINE_STATE.json`."""
+    logs_p = Path(logs_dir)
+    logs_p.mkdir(parents=True, exist_ok=True)
+
+    active_locks = []
+    if locks_dir and os.path.isdir(locks_dir):
+        for fn in sorted(os.listdir(locks_dir)):
+            if fn.endswith(".lock.json"):
+                info = _read_json(os.path.join(locks_dir, fn), {}) or {}
+                active_locks.append(f"{fn[:-10]}({info.get('label', '?')})")
+
+    lines = [
+        f"# GraphDR Status ({_git_short_hash()})",
+        f"- Stage: `{stage}` | Session: `{SESSION_LABEL}`",
+        f"- Updated: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}",
+        f"- Active locks: {', '.join(active_locks) if active_locks else 'none'}",
+    ]
+    if state_dict and "stages" in state_dict:
+        st_info = state_dict["stages"].get(stage, {})
+        lines.append(f"- Stage status: `{st_info.get('status', 'unknown')}` (attempts={st_info.get('attempts', 0)})")
+        if st_info.get("key_metrics"):
+            lines.append(f"- Metrics: `{json.dumps(st_info['key_metrics'])}`")
+        if st_info.get("last_error_summary"):
+            lines.append(f"- Blocker: {st_info['last_error_summary'][:160]}")
+    for ln in (extra_lines or []):
+        lines.append(ln)
+    lines = lines[:25]
+    (logs_p / "STATUS.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    if error_tb is not None:
+        redacted = _redact_secrets(error_tb).splitlines()[-60:]
+        (logs_p / "latest_error.log").write_text("\n".join(redacted) + "\n", encoding="utf-8")
+
+    if state_dict is not None:
+        _write_json(logs_p / "PIPELINE_STATE.json", state_dict)
+
+
 @dataclass(frozen=True)
 class GraphDRPaths:
     """All persistent (Drive) and scratch (local VM) paths for GraphDR."""
 
     drive_root: str
     local_root: str
+    local_tmp_shards: str
+    local_ddr_raw: str
     old_dr_drive_root: str
     iqa_model_path: str
     vessel_model_path: str
-    raw_datasets: dict[str, str]
+    eyepacs_shards_dir: str
+    eyepacs_labels_csv: str
+    aptos_shards_dir: str
+    aptos_raw_dir: str
+    ddr_tar_path: str
+    ddr_audit_dir: str
+    ddr_raw_fallback_dir: str
+    idrid_raw_dir: str
+    eyeq_root: str
+    messidor2_dir: str
 
     @property
     def manifests(self) -> str:
@@ -113,8 +247,10 @@ class GraphDRPaths:
             self.logs,
             self.results,
             self.local_root,
+            self.local_tmp_shards,
+            self.local_ddr_raw,
         ):
-            os.makedirs(d, exist_ok=True)
+            Path(d).mkdir(parents=True, exist_ok=True)
         return self
 
 
@@ -139,11 +275,22 @@ def get_paths(cfg: dict[str, Any]) -> GraphDRPaths:
     p = cfg["paths"]["paths"]
     return GraphDRPaths(
         drive_root=p["drive_root"],
-        local_root=p["local_root"],
+        local_root=p.get("local_root", "/content/graph_dr_work"),
+        local_tmp_shards=p.get("local_tmp_shards", "/content/tmp_shards"),
+        local_ddr_raw=p.get("local_ddr_raw", "/content/ddr_raw"),
         old_dr_drive_root=p["old_dr_drive_root"],
         iqa_model_path=p["iqa_model_path"],
         vessel_model_path=p["vessel_model_path"],
-        raw_datasets=dict(p.get("raw_datasets", {})),
+        eyepacs_shards_dir=p["eyepacs_shards_dir"],
+        eyepacs_labels_csv=p["eyepacs_labels_csv"],
+        aptos_shards_dir=p["aptos_shards_dir"],
+        aptos_raw_dir=p["aptos_raw_dir"],
+        ddr_tar_path=p["ddr_tar_path"],
+        ddr_audit_dir=p["ddr_audit_dir"],
+        ddr_raw_fallback_dir=p["ddr_raw_fallback_dir"],
+        idrid_raw_dir=p["idrid_raw_dir"],
+        eyeq_root=p["eyeq_root"],
+        messidor2_dir=p["messidor2_dir"],
     )
 
 
@@ -197,12 +344,10 @@ def acquire_lock(
 
 
 def refresh_lock(path: str | Path) -> None:
-    """Update heartbeat timestamp on an owned lock."""
     _write_lock(path)
 
 
 def release_lock(path: str | Path) -> None:
-    """Release lock only if owned by this session."""
     info = _read_json(path)
     if info and info.get("session") == SESSION_ID:
         try:
@@ -221,13 +366,7 @@ def run_job_queue(
     stale_minutes: float = DEFAULT_STALE_MINUTES,
     confirm_wait_s: float = DEFAULT_CONFIRM_WAIT_S,
 ) -> list[dict[str, Any]]:
-    """Execute or inspect a multi-account resumable job queue.
-
-    `run_action`:
-      - `"status"`: report all jobs and return status list without running anything.
-      - `"continue_next"`: run all unfinished, non-busy jobs in order.
-      - `"continue_run"`: run only `target_job_id`.
-    """
+    """Execute or inspect a multi-account resumable job queue."""
     if run_action not in ("status", "continue_next", "continue_run"):
         raise ValueError(f"Unknown RUN_ACTION={run_action!r}. Must be status | continue_next | continue_run.")
 

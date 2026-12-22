@@ -42,9 +42,10 @@ semantic_stream:
 
 phase_at:
   enabled_for: ["A2_retfound_phaseat", "A4_full_dual_stream"]
-  epsilon: 0.15
+  # Tuned conservative knob so Fourier phase perturbations do not wash out fine Grade 3 vs 4 lesions
+  epsilon: 0.08
   steps: 1
-  step_size: 0.15
+  step_size: 0.08
   clean_loss_weight: 0.5
 
 training:

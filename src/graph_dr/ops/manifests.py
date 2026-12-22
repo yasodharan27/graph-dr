@@ -1,7 +1,8 @@
-"""Master manifest management, Messidor-2 quarantine, and joint APTOS:EyePACS sampling."""
+"""Master manifest management, sharded/archived dataset discovery, Messidor-2 quarantine, and joint sampling."""
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Iterable
@@ -14,12 +15,17 @@ QUARANTINED_DATASETS = frozenset({"messidor2", "messidor-2", "messidor_2"})
 MANIFEST_COLUMNS = [
     "image_id",
     "dataset",
-    "split",          # "train" | "val" | "cal" | "test" | "quarantined_test"
+    "split",            # "train" | "val" | "cal" | "test" | "quarantined_test"
+    "source_kind",      # "crop_npy_shard" | "tar_member" | "raw_file"
     "raw_path",
-    "grade",          # int 0..4
+    "shard_path",
+    "shard_index",
+    "is_preprocessed",
+    "grade",            # int 0..4
     "patient_id",
     "camera_family",
-    "quality_tier",   # "Good" | "Usable" | "Reject"
+    "ddr_is_primary",
+    "quality_tier",     # "Good" | "Usable" | "Reject" | "pending_raw_iqa"
     "prob_good",
     "prob_usable",
     "prob_reject",
@@ -62,7 +68,7 @@ def load_manifest(
     path: str | Path,
     datasets: Iterable[str] | None = None,
     splits: Iterable[str] | None = None,
-    exclude_reject_iqa: bool = True,
+    exclude_reject_iqa: bool = False,
     allow_quarantined: bool = False,
     caller_context: str = "train",
 ) -> pd.DataFrame:
@@ -76,8 +82,6 @@ def load_manifest(
     df = pd.read_parquet(path)
 
     if not allow_quarantined:
-        # Filter out quarantined rows first if caller didn't explicitly ask for them,
-        # OR raise if caller explicitly requested a quarantined dataset.
         if datasets is not None:
             for d in datasets:
                 if _is_quarantined_name(d):
@@ -108,12 +112,7 @@ def build_joint_epoch_indices(
     ratio_aptos: int = 1,
     ratio_eyepacs: int = 2,
 ) -> np.ndarray:
-    """Build deterministic joint APTOS:EyePACS (1:2 per epoch) training indices.
-
-    Takes all APTOS2019 training rows (times `ratio_aptos`) and samples
-    `ratio_eyepacs / ratio_aptos` times as many EyePACS training rows per epoch,
-    then shuffles deterministically using `(seed, epoch)`.
-    """
+    """Deterministic joint APTOS:EyePACS (1:2 per epoch) training indices."""
     assert_no_quarantined(df, context="joint_epoch_sampling")
     ds_lower = df["dataset"].astype(str).str.strip().str.lower()
     aptos_idx = np.flatnonzero(ds_lower == "aptos2019")
@@ -125,7 +124,6 @@ def build_joint_epoch_indices(
         raise ValueError("No eyepacs rows found in training manifest.")
 
     rng = np.random.default_rng(seed * 10000 + epoch)
-    n_aptos = len(aptos_idx) * ratio_aptos
     n_eyepacs = int(round(len(aptos_idx) * (ratio_eyepacs / max(1, ratio_aptos))))
 
     sampled_aptos = np.tile(aptos_idx, ratio_aptos)
@@ -137,160 +135,231 @@ def build_joint_epoch_indices(
     return combined
 
 
-def _find_image_file(root: Path, stem_or_name: str) -> Path | None:
-    p = root / stem_or_name
-    if p.is_file():
-        return p
-    for ext in (".png", ".jpg", ".jpeg", ".tif", ".tiff"):
-        cand = root / f"{stem_or_name}{ext}"
-        if cand.is_file():
-            return cand
-    return None
-
-
-def discover_raw_dataset_rows(dataset_name: str, raw_dir: str | Path) -> pd.DataFrame:
-    """Discover raw images and labels from Drive `raw/` directories without touching `processed/`."""
-    raw_path = Path(raw_dir)
-    parts_lower = [part.lower() for part in raw_path.parts]
-    if "processed" in parts_lower or "raw" not in parts_lower:
-        raise ValueError(f"Dataset path {raw_dir!r} must point to a `raw/` directory, never `processed/`.")
-
-    ds = dataset_name.strip().lower()
-    rows: list[dict] = []
-    if not raw_path.exists():
+def _normalize_df(rows: list[dict]) -> pd.DataFrame:
+    if not rows:
         return pd.DataFrame(columns=MANIFEST_COLUMNS)
+    df = pd.DataFrame(rows)
+    for col in MANIFEST_COLUMNS:
+        if col not in df.columns:
+            df[col] = np.nan if col.startswith("prob_") else None
+    return df[MANIFEST_COLUMNS]
 
-    if ds == "ddr":
-        label_file = raw_path / "DR_grading" / "test.txt"
-        img_dir = raw_path / "DR_grading" / "test"
-        if label_file.exists() and img_dir.exists():
-            with open(label_file, encoding="utf-8") as fh:
+
+def build_eyepacs_manifest_from_shards(shards_dir: str | Path, labels_csv: str | Path) -> pd.DataFrame:
+    """Build EyePACS manifest from `index.json` + `trainLabels.csv` joined strictly on `Path(x).stem`.
+
+    FORBIDDEN: Never calls `os.stat()`, `Path.exists()`, or `glob()` inside `EyePACS/raw/train/`.
+    """
+    shards_path = Path(shards_dir)
+    index_path = shards_path / "index.json"
+    if not index_path.exists():
+        return _normalize_df([])
+
+    with open(index_path, "r", encoding="utf-8") as fh:
+        idx_data = json.load(fh)
+
+    grade_by_stem: dict[str, int] = {}
+    if Path(labels_csv).exists():
+        df_lbl = pd.read_csv(labels_csv)
+        for _, r in df_lbl.iterrows():
+            grade_by_stem[Path(str(r["image"]).strip()).stem] = int(r["level"])
+
+    rows: list[dict] = []
+    for shard_name, meta in sorted(idx_data.get("shards", {}).items()):
+        split = str(meta["split"])
+        images = meta["images"]
+        shard_grades = meta.get("grades")
+        shard_full = str(shards_path / shard_name)
+        for i, img_name in enumerate(images):
+            stem = Path(str(img_name)).stem
+            grade = int(shard_grades[i]) if shard_grades is not None else grade_by_stem[stem]
+            pid = stem.split("_")[0]
+            rows.append({
+                "image_id": f"eyepacs_{stem}",
+                "dataset": "eyepacs",
+                "split": split,
+                "source_kind": "crop_npy_shard",
+                "raw_path": None,
+                "shard_path": shard_full,
+                "shard_index": int(i),
+                "is_preprocessed": True,
+                "grade": grade,
+                "patient_id": f"eyepacs_{pid}",
+                "camera_family": "eyepacs",
+                "ddr_is_primary": False,
+            })
+    return _normalize_df(rows)
+
+
+def build_aptos_manifest_from_shards(shards_dir: str | Path, raw_dir: str | Path) -> pd.DataFrame:
+    """Build APTOS 2019 manifest from `frames_crop_v1/index.json` + `raw/train.csv`."""
+    shards_path = Path(shards_dir)
+    index_path = shards_path / "index.json"
+    if not index_path.exists():
+        return _normalize_df([])
+
+    with open(index_path, "r", encoding="utf-8") as fh:
+        idx_data = json.load(fh)
+
+    grade_by_stem: dict[str, int] = {}
+    csv_p = Path(raw_dir) / "train.csv"
+    if csv_p.exists():
+        df_csv = pd.read_csv(csv_p)
+        for _, r in df_csv.iterrows():
+            grade_by_stem[Path(str(r["id_code"]).strip()).stem] = int(r["diagnosis"])
+
+    rows: list[dict] = []
+    for shard_name, meta in sorted(idx_data.get("shards", {}).items()):
+        split = str(meta["split"])
+        images = meta["images"]
+        shard_grades = meta.get("grades")
+        shard_full = str(shards_path / shard_name)
+        for i, img_name in enumerate(images):
+            stem = Path(str(img_name)).stem
+            grade = int(shard_grades[i]) if shard_grades is not None else grade_by_stem[stem]
+            rows.append({
+                "image_id": f"aptos_{stem}",
+                "dataset": "aptos2019",
+                "split": split,
+                "source_kind": "crop_npy_shard",
+                "raw_path": str(Path(raw_dir) / "train_images" / f"{stem}.png"),
+                "shard_path": shard_full,
+                "shard_index": int(i),
+                "is_preprocessed": True,
+                "grade": grade,
+                "patient_id": f"aptos_{stem}",
+                "camera_family": "aptos2019",
+                "ddr_is_primary": False,
+            })
+    return _normalize_df(rows)
+
+
+def build_ddr_manifest_from_audit(
+    audit_dir: str | Path,
+    tar_path: str | Path,
+    fallback_raw_dir: str | Path | None = None,
+) -> pd.DataFrame:
+    """Build DDR manifest from verified audit CSVs (`primary` 3,540 & `broader` 3,725)."""
+    audit_p = Path(audit_dir)
+    primary_csv = audit_p / "ddr_grading_primary_v1.csv"
+    broader_csv = audit_p / "ddr_grading_broader_v1.csv"
+
+    rows: list[dict] = []
+    if broader_csv.exists():
+        primary_set = set()
+        if primary_csv.exists():
+            primary_set = set(pd.read_csv(primary_csv)["image"].astype(str).str.strip())
+        df_b = pd.read_csv(broader_csv)
+        for _, r in df_b.iterrows():
+            img_name = str(r["image"]).strip()
+            stem = Path(img_name).stem
+            rows.append({
+                "image_id": f"ddr_{stem}",
+                "dataset": "ddr",
+                "split": "test",
+                "source_kind": "tar_member",
+                "raw_path": img_name,
+                "shard_path": str(tar_path),
+                "shard_index": -1,
+                "is_preprocessed": False,
+                "grade": int(r["grade"]),
+                "patient_id": f"ddr_{stem}",
+                "camera_family": str(r.get("family", "ddr")),
+                "ddr_is_primary": bool(img_name in primary_set) if primary_set else True,
+            })
+    elif fallback_raw_dir is not None:
+        lbl_file = Path(fallback_raw_dir) / "DR_grading" / "test.txt"
+        if lbl_file.exists():
+            with open(lbl_file, encoding="utf-8") as fh:
                 for line in fh:
                     if not line.strip():
                         continue
-                    name, lbl_str = line.split()
-                    lbl = int(lbl_str)
-                    if lbl == 5:  # DDR ungradable
+                    name, lbl_s = line.split()
+                    lbl = int(lbl_s)
+                    if lbl == 5:
                         continue
-                    img_p = _find_image_file(img_dir, name)
-                    if img_p is not None:
-                        rows.append({
-                            "image_id": f"ddr_{Path(name).stem}",
-                            "dataset": "ddr",
-                            "split": "test",
-                            "raw_path": str(img_p),
-                            "grade": lbl,
-                            "patient_id": f"ddr_{Path(name).stem}",
-                            "camera_family": "ddr",
-                        })
-    elif ds == "aptos2019":
-        csv_p = raw_path / "train.csv"
-        img_dir = raw_path / "train_images" if (raw_path / "train_images").is_dir() else raw_path
+                    rows.append({
+                        "image_id": f"ddr_{Path(name).stem}",
+                        "dataset": "ddr",
+                        "split": "test",
+                        "source_kind": "raw_file",
+                        "raw_path": str(Path(fallback_raw_dir) / "DR_grading" / "test" / name),
+                        "shard_path": None,
+                        "shard_index": -1,
+                        "is_preprocessed": False,
+                        "grade": lbl,
+                        "patient_id": f"ddr_{Path(name).stem}",
+                        "camera_family": "ddr",
+                        "ddr_is_primary": True,
+                    })
+    return _normalize_df(rows)
+
+
+def build_idrid_manifest(idrid_raw_dir: str | Path) -> pd.DataFrame:
+    """Build IDRiD manifest (103 raw test images), enforcing `"processed"` never in path."""
+    raw_p = Path(idrid_raw_dir)
+    parts_lower = [part.lower() for part in raw_p.parts]
+    if "processed" in parts_lower or "raw" not in parts_lower:
+        raise ValueError(f"IDRiD path {idrid_raw_dir!r} must point to raw/ and never processed/.")
+    if not raw_p.exists():
+        return _normalize_df([])
+
+    rows: list[dict] = []
+    for sub_csv, sub_img in (
+        ("2. Groundtruths/b. IDRiD_Disease Grading_Testing Labels.csv", "1. Original Images/b. Testing Set"),
+        ("labels.csv", ""),
+    ):
+        csv_p = raw_p / sub_csv
+        img_dir = raw_p / sub_img if sub_img else raw_p
         if csv_p.exists():
             df_csv = pd.read_csv(csv_p)
             for _, r in df_csv.iterrows():
-                img_id = str(r["id_code"]).strip()
-                img_p = _find_image_file(img_dir, img_id)
-                if img_p is not None:
-                    rows.append({
-                        "image_id": f"aptos_{img_id}",
-                        "dataset": "aptos2019",
-                        "split": "train",
-                        "raw_path": str(img_p),
-                        "grade": int(r["diagnosis"]),
-                        "patient_id": f"aptos_{img_id}",
-                        "camera_family": "aptos2019",
-                    })
-    elif ds == "eyepacs":
-        csv_p = raw_path / "trainLabels.csv"
-        if not csv_p.exists():
-            csv_p = raw_path / "labels.csv"
-        img_dir = raw_path / "train" if (raw_path / "train").is_dir() else raw_path
-        if csv_p.exists():
-            df_csv = pd.read_csv(csv_p)
-            for _, r in df_csv.iterrows():
-                img_id = str(r["image"]).strip()
-                img_p = _find_image_file(img_dir, img_id)
-                if img_p is not None:
-                    pid = img_id.split("_")[0]
-                    rows.append({
-                        "image_id": f"eyepacs_{img_id}",
-                        "dataset": "eyepacs",
-                        "split": "train",
-                        "raw_path": str(img_p),
-                        "grade": int(r["level"]),
-                        "patient_id": f"eyepacs_{pid}",
-                        "camera_family": "eyepacs",
-                    })
-    elif ds == "idrid":
-        for sub_csv, sub_img in (
-            ("2. Groundtruths/b. IDRiD_Disease Grading_Testing Labels.csv", "1. Original Images/b. Testing Set"),
-            ("labels.csv", ""),
-        ):
-            csv_p = raw_path / sub_csv
-            img_dir = raw_path / sub_img if sub_img else raw_path
-            if csv_p.exists():
-                df_csv = pd.read_csv(csv_p)
-                for _, r in df_csv.iterrows():
-                    img_id = str(r["Image name"]).strip()
-                    img_p = _find_image_file(img_dir, img_id)
-                    if img_p is not None:
-                        rows.append({
-                            "image_id": f"idrid_{img_id}",
-                            "dataset": "idrid",
-                            "split": "test",
-                            "raw_path": str(img_p),
-                            "grade": int(r["Retinopathy grade"]),
-                            "patient_id": f"idrid_{img_id}",
-                            "camera_family": "idrid_kovacs",
-                        })
-                break
-    elif ds == "messidor2":
-        csv_p = raw_path / "messidor_data.csv"
-        if not csv_p.exists():
-            csv_p = raw_path / "labels.csv"
-        img_dir = raw_path / "IMAGES" if (raw_path / "IMAGES").is_dir() else raw_path
-        if csv_p.exists():
-            df_csv = pd.read_csv(csv_p)
-            id_col = "image_id" if "image_id" in df_csv.columns else df_csv.columns[0]
-            g_col = "adjudicated_dr_grade" if "adjudicated_dr_grade" in df_csv.columns else df_csv.columns[1]
-            for _, r in df_csv.iterrows():
-                img_id = str(r[id_col]).strip()
-                img_p = _find_image_file(img_dir, img_id)
-                if img_p is not None:
-                    rows.append({
-                        "image_id": f"messidor2_{Path(img_id).stem}",
-                        "dataset": "messidor2",
-                        "split": "quarantined_test",
-                        "raw_path": str(img_p),
-                        "grade": int(r[g_col]),
-                        "patient_id": f"messidor2_{Path(img_id).stem}",
-                        "camera_family": "messidor2",
-                    })
-
-    if not rows:
-        return pd.DataFrame(columns=MANIFEST_COLUMNS)
-    df_out = pd.DataFrame(rows)
-    for col in MANIFEST_COLUMNS:
-        if col not in df_out.columns:
-            df_out[col] = np.nan if col.startswith("prob_") else None
-    return df_out[MANIFEST_COLUMNS]
+                img_id = str(r["Image name"]).strip()
+                cand = img_dir / f"{img_id}.jpg"
+                if not cand.exists():
+                    cand = img_dir / img_id
+                rows.append({
+                    "image_id": f"idrid_{Path(img_id).stem}",
+                    "dataset": "idrid",
+                    "split": "test",
+                    "source_kind": "raw_file",
+                    "raw_path": str(cand),
+                    "shard_path": None,
+                    "shard_index": -1,
+                    "is_preprocessed": False,
+                    "grade": int(r["Retinopathy grade"]),
+                    "patient_id": f"idrid_{Path(img_id).stem}",
+                    "camera_family": "idrid_kovacs",
+                    "ddr_is_primary": False,
+                })
+            break
+    return _normalize_df(rows)
 
 
-def build_master_manifest(paths_obj, seed: int = 42, val_frac: float = 0.2) -> pd.DataFrame:
-    """Build and save `master_manifest.parquet` from configured `raw_datasets`."""
-    dfs = []
-    for ds_name, raw_dir in paths_obj.raw_datasets.items():
-        df_ds = discover_raw_dataset_rows(ds_name, raw_dir)
-        if df_ds.empty:
-            continue
-        if ds_name in ("aptos2019", "eyepacs"):
-            rng = np.random.default_rng(seed)
-            uniq_p = df_ds["patient_id"].unique()
-            val_p = set(rng.choice(uniq_p, size=max(1, int(len(uniq_p) * val_frac)), replace=False))
-            df_ds["split"] = np.where(df_ds["patient_id"].isin(val_p), "val", "train")
-        dfs.append(df_ds)
+def build_master_manifest(paths_obj, verify_counts: bool = True) -> pd.DataFrame:
+    """Build and save `master_manifest.parquet` from sharded/archived read-only assets."""
+    df_ep = build_eyepacs_manifest_from_shards(paths_obj.eyepacs_shards_dir, paths_obj.eyepacs_labels_csv)
+    df_ap = build_aptos_manifest_from_shards(paths_obj.aptos_shards_dir, paths_obj.aptos_raw_dir)
+    df_ddr = build_ddr_manifest_from_audit(paths_obj.ddr_audit_dir, paths_obj.ddr_tar_path, paths_obj.ddr_raw_fallback_dir)
+    df_id = build_idrid_manifest(paths_obj.idrid_raw_dir)
 
-    full = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame(columns=MANIFEST_COLUMNS)
+    if verify_counts:
+        ep_tr = int((df_ep["split"] == "train").sum())
+        ep_va = int((df_ep["split"] == "val").sum())
+        ap_tr = int((df_ap["split"] == "train").sum())
+        ap_va = int((df_ap["split"] == "val").sum())
+        ddr_prim = int(df_ddr["ddr_is_primary"].sum()) if not df_ddr.empty else 0
+        ddr_all = len(df_ddr)
+        id_all = len(df_id)
+        if (ep_tr, ep_va) != (31610, 3512):
+            raise RuntimeError(f"Expected EyePACS (31610 train, 3512 val), got ({ep_tr}, {ep_va})")
+        if (ap_tr, ap_va) != (2921, 730):
+            raise RuntimeError(f"Expected APTOS (2921 train, 730 val), got ({ap_tr}, {ap_va})")
+        if (ddr_prim, ddr_all) != (3540, 3725):
+            raise RuntimeError(f"Expected DDR (3540 primary, 3725 broader), got ({ddr_prim}, {ddr_all})")
+        if id_all != 103:
+            raise RuntimeError(f"Expected IDRiD 103, got {id_all}")
+
+    full = pd.concat([df_ep, df_ap, df_ddr, df_id], ignore_index=True)
     save_manifest(full, paths_obj.master_manifest_path)
     return full

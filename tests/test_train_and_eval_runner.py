@@ -5,7 +5,7 @@ import torch
 
 from graph_dr.eval_runner import run_certification_from_npz
 from graph_dr.fusion_head.corn_head import decode_corn_logits
-from graph_dr.ops.colab_runner import GraphDRPaths, load_configs
+from graph_dr.ops.colab_runner import GraphDRPaths, get_paths, load_configs
 from graph_dr.ops.manifests import QuarantineViolationError
 from graph_dr.semantic_stream.retfound_peft import (
     RETFOUND_HF_REPO,
@@ -19,15 +19,12 @@ from graph_dr.train import train_one_run
 
 
 def _tmp_paths(tmp_path) -> GraphDRPaths:
-    p = GraphDRPaths(
-        drive_root=str(tmp_path / "GraphDR"),
-        local_root=str(tmp_path / "work"),
-        old_dr_drive_root=str(tmp_path / "old_dr"),
-        iqa_model_path=str(tmp_path / "iqa.keras"),
-        vessel_model_path=str(tmp_path / "vessel.pth"),
-        raw_datasets={},
-    )
-    return p.ensure()
+    cfg = load_configs()
+    cfg["paths"]["paths"]["drive_root"] = str(tmp_path / "GraphDR")
+    cfg["paths"]["paths"]["local_root"] = str(tmp_path / "work")
+    cfg["paths"]["paths"]["local_tmp_shards"] = str(tmp_path / "tmp_shards")
+    cfg["paths"]["paths"]["local_ddr_raw"] = str(tmp_path / "ddr_raw")
+    return get_paths(cfg).ensure()
 
 
 def test_train_one_run_and_checkpoint_resume(tmp_path):
