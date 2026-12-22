@@ -17,13 +17,16 @@ from graph_dr.frontend.preprocess import (
 )
 from graph_dr.ops.colab_runner import (
     classify_error,
+    get_paths,
     load_configs,
     load_runtime_overrides,
     record_oom_override,
+    run_stage_with_logging,
     update_pipeline_state,
     write_status_files,
 )
 from graph_dr.ops.manifests import (
+    build_aptos_manifest_from_shards,
     build_ddr_manifest_from_audit,
     build_eyepacs_manifest_from_shards,
 )
@@ -34,13 +37,13 @@ def test_sharded_eyepacs_and_ddr_audit_manifest(tmp_path):
     shards_dir = tmp_path / "eyepacs_shards"
     shards_dir.mkdir()
     index = {
+        "frames": {"train": 2, "val": 0},
         "shards": {
             "frames_train_000.npy": {
                 "split": "train",
                 "images": ["10_left.jpeg", "10_right.jpeg"],
-                "grades": [0, 2],
             }
-        }
+        },
     }
     (shards_dir / "index.json").write_text(json.dumps(index), encoding="utf-8")
     labels_csv = tmp_path / "trainLabels.csv"
@@ -49,8 +52,28 @@ def test_sharded_eyepacs_and_ddr_audit_manifest(tmp_path):
     df_ep = build_eyepacs_manifest_from_shards(shards_dir, labels_csv)
     assert len(df_ep) == 2
     assert set(df_ep["image_id"]) == {"eyepacs_10_left", "eyepacs_10_right"}
+    assert df_ep["grade"].tolist() == [0, 2]
     assert (df_ep["source_kind"] == "crop_npy_shard").all()
     assert df_ep["is_preprocessed"].all()
+
+    # APTOS exact schema (bare stems in index.json + id_code,diagnosis in train.csv)
+    ap_shards = tmp_path / "aptos_shards"
+    ap_shards.mkdir()
+    ap_raw = tmp_path / "aptos_raw"
+    ap_raw.mkdir()
+    (ap_shards / "index.json").write_text(
+        json.dumps({"frames": {"train": 1}, "shards": {"frames_train_000.npy": {"split": "train", "images": ["000c1434d8d7"]}}}),
+        encoding="utf-8",
+    )
+    (ap_raw / "train.csv").write_text("id_code,diagnosis\n000c1434d8d7,2\n", encoding="utf-8")
+    df_ap = build_aptos_manifest_from_shards(ap_shards, ap_raw)
+    assert len(df_ap) == 1
+    assert df_ap["image_id"].iloc[0] == "aptos_000c1434d8d7"
+    assert int(df_ap["grade"].iloc[0]) == 2
+
+    # Missing index.json raises FileNotFoundError instead of silently returning empty
+    with pytest.raises(FileNotFoundError):
+        build_eyepacs_manifest_from_shards(tmp_path / "missing_dir", labels_csv)
 
     audit_dir = tmp_path / "ddr_audit"
     audit_dir.mkdir()
@@ -156,3 +179,21 @@ def test_colab_runner_self_healing_and_status_files(tmp_path):
     assert len(status_lines) <= 25
     assert len(err_lines) <= 60
     assert "secret123" not in (logs_dir / "latest_error.log").read_text(encoding="utf-8")
+
+    # run_stage_with_logging writes STATUS.md, PIPELINE_STATE.json, and latest_error.log on failure
+    cfg = load_configs()
+    cfg["paths"]["paths"]["drive_root"] = str(tmp_path / "GraphDR")
+    cfg["paths"]["paths"]["local_root"] = str(tmp_path / "work")
+    cfg["paths"]["paths"]["local_tmp_shards"] = str(tmp_path / "tmp_shards")
+    cfg["paths"]["paths"]["local_ddr_raw"] = str(tmp_path / "ddr_raw")
+    p = get_paths(cfg).ensure()
+
+    def _boom():
+        raise RuntimeError("boom_test_error")
+
+    with pytest.raises(RuntimeError, match="boom_test_error"):
+        run_stage_with_logging("00_iqa", _boom, p)
+
+    assert (tmp_path / "GraphDR" / "logs" / "STATUS.md").exists()
+    assert (tmp_path / "GraphDR" / "logs" / "PIPELINE_STATE.json").exists()
+    assert "boom_test_error" in (tmp_path / "GraphDR" / "logs" / "latest_error.log").read_text(encoding="utf-8")

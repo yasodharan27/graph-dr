@@ -153,26 +153,46 @@ def build_eyepacs_manifest_from_shards(shards_dir: str | Path, labels_csv: str |
     shards_path = Path(shards_dir)
     index_path = shards_path / "index.json"
     if not index_path.exists():
-        return _normalize_df([])
+        raise FileNotFoundError(f"EyePACS shard index not found: {index_path}")
+
+    labels_path = Path(labels_csv)
+    if not labels_path.exists():
+        raise FileNotFoundError(f"EyePACS labels CSV not found: {labels_path}")
 
     with open(index_path, "r", encoding="utf-8") as fh:
         idx_data = json.load(fh)
 
-    grade_by_stem: dict[str, int] = {}
-    if Path(labels_csv).exists():
-        df_lbl = pd.read_csv(labels_csv)
-        for _, r in df_lbl.iterrows():
-            grade_by_stem[Path(str(r["image"]).strip()).stem] = int(r["level"])
+    shards_dict = idx_data.get("shards")
+    if not shards_dict:
+        raise ValueError(f"EyePACS index.json has no 'shards' entries: {index_path}")
+
+    df_lbl = pd.read_csv(labels_path)
+    for col in ("image", "level"):
+        if col not in df_lbl.columns:
+            raise KeyError(f"Missing required column {col!r} in EyePACS labels CSV: {labels_path}")
+
+    grade_by_stem: dict[str, int] = {
+        Path(str(r["image"]).strip()).stem: int(r["level"])
+        for _, r in df_lbl.iterrows()
+    }
 
     rows: list[dict] = []
-    for shard_name, meta in sorted(idx_data.get("shards", {}).items()):
-        split = str(meta["split"])
+    unmatched: list[str] = []
+    for shard_name, meta in sorted(shards_dict.items()):
+        split = str(meta["split"]).strip().lower()
         images = meta["images"]
         shard_grades = meta.get("grades")
         shard_full = str(shards_path / shard_name)
         for i, img_name in enumerate(images):
             stem = Path(str(img_name)).stem
-            grade = int(shard_grades[i]) if shard_grades is not None else grade_by_stem[stem]
+            if stem not in grade_by_stem:
+                if shard_grades is not None:
+                    grade = int(shard_grades[i])
+                else:
+                    unmatched.append(stem)
+                    continue
+            else:
+                grade = grade_by_stem[stem]
             pid = stem.split("_")[0]
             rows.append({
                 "image_id": f"eyepacs_{stem}",
@@ -188,6 +208,9 @@ def build_eyepacs_manifest_from_shards(shards_dir: str | Path, labels_csv: str |
                 "camera_family": "eyepacs",
                 "ddr_is_primary": False,
             })
+
+    if unmatched:
+        raise ValueError(f"EyePACS: {len(unmatched)} shard stems missing from {labels_path} (e.g. {unmatched[:3]})")
     return _normalize_df(rows)
 
 
@@ -196,27 +219,46 @@ def build_aptos_manifest_from_shards(shards_dir: str | Path, raw_dir: str | Path
     shards_path = Path(shards_dir)
     index_path = shards_path / "index.json"
     if not index_path.exists():
-        return _normalize_df([])
+        raise FileNotFoundError(f"APTOS shard index not found: {index_path}")
+
+    csv_p = Path(raw_dir) / "train.csv"
+    if not csv_p.exists():
+        raise FileNotFoundError(f"APTOS train.csv not found: {csv_p}")
 
     with open(index_path, "r", encoding="utf-8") as fh:
         idx_data = json.load(fh)
 
-    grade_by_stem: dict[str, int] = {}
-    csv_p = Path(raw_dir) / "train.csv"
-    if csv_p.exists():
-        df_csv = pd.read_csv(csv_p)
-        for _, r in df_csv.iterrows():
-            grade_by_stem[Path(str(r["id_code"]).strip()).stem] = int(r["diagnosis"])
+    shards_dict = idx_data.get("shards")
+    if not shards_dict:
+        raise ValueError(f"APTOS index.json has no 'shards' entries: {index_path}")
+
+    df_csv = pd.read_csv(csv_p)
+    for col in ("id_code", "diagnosis"):
+        if col not in df_csv.columns:
+            raise KeyError(f"Missing required column {col!r} in APTOS CSV: {csv_p}")
+
+    grade_by_stem: dict[str, int] = {
+        Path(str(r["id_code"]).strip()).stem: int(r["diagnosis"])
+        for _, r in df_csv.iterrows()
+    }
 
     rows: list[dict] = []
-    for shard_name, meta in sorted(idx_data.get("shards", {}).items()):
-        split = str(meta["split"])
+    unmatched: list[str] = []
+    for shard_name, meta in sorted(shards_dict.items()):
+        split = str(meta["split"]).strip().lower()
         images = meta["images"]
         shard_grades = meta.get("grades")
         shard_full = str(shards_path / shard_name)
         for i, img_name in enumerate(images):
             stem = Path(str(img_name)).stem
-            grade = int(shard_grades[i]) if shard_grades is not None else grade_by_stem[stem]
+            if stem not in grade_by_stem:
+                if shard_grades is not None:
+                    grade = int(shard_grades[i])
+                else:
+                    unmatched.append(stem)
+                    continue
+            else:
+                grade = grade_by_stem[stem]
             rows.append({
                 "image_id": f"aptos_{stem}",
                 "dataset": "aptos2019",
@@ -231,6 +273,9 @@ def build_aptos_manifest_from_shards(shards_dir: str | Path, raw_dir: str | Path
                 "camera_family": "aptos2019",
                 "ddr_is_primary": False,
             })
+
+    if unmatched:
+        raise ValueError(f"APTOS: {len(unmatched)} shard stems missing from {csv_p} (e.g. {unmatched[:3]})")
     return _normalize_df(rows)
 
 
@@ -292,6 +337,10 @@ def build_ddr_manifest_from_audit(
                         "camera_family": "ddr",
                         "ddr_is_primary": True,
                     })
+    if not rows:
+        raise FileNotFoundError(
+            f"DDR audit CSVs not found in {audit_dir!r} (and fallback {fallback_raw_dir!r} missing)."
+        )
     return _normalize_df(rows)
 
 
@@ -302,7 +351,7 @@ def build_idrid_manifest(idrid_raw_dir: str | Path) -> pd.DataFrame:
     if "processed" in parts_lower or "raw" not in parts_lower:
         raise ValueError(f"IDRiD path {idrid_raw_dir!r} must point to raw/ and never processed/.")
     if not raw_p.exists():
-        return _normalize_df([])
+        raise FileNotFoundError(f"IDRiD raw directory not found: {raw_p}")
 
     rows: list[dict] = []
     for sub_csv, sub_img in (

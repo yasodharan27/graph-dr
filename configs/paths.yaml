@@ -14,9 +14,9 @@ paths:
   vessel_model_path: "/content/drive/MyDrive/DiabeticRetinopathy/exported_models/VesselSegmentation/best_model.pth"
 
   # Sharded/archived read-only assets (avoids Drive FUSE stat() timeouts on 35k loose files)
-  eyepacs_shards_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/EyePACS/processed/adaptation_frames_crop_v1"
+  eyepacs_shards_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/EyePACS/adaptation_frames_crop_v1"
   eyepacs_labels_csv: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/EyePACS/raw/trainLabels.csv"
-  aptos_shards_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/APTOS2019/processed/frames_crop_v1"
+  aptos_shards_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/APTOS2019/frames_crop_v1"
   aptos_raw_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/APTOS2019/raw"
   ddr_tar_path: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/DDR/grading_test_v1/ddr_grading_test_3725.tar"
   ddr_audit_dir: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/DDR/grading_test_v1/audit"

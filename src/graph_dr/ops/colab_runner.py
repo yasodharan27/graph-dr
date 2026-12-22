@@ -172,6 +172,37 @@ def write_status_files(
         _write_json(logs_p / "PIPELINE_STATE.json", state_dict)
 
 
+def run_stage_with_logging(
+    stage_name: str,
+    fn: Callable[[], Any],
+    paths: "GraphDRPaths",
+    extra_lines: list[str] | None = None,
+) -> Any:
+    """Wrap any notebook stage with automatic `STATUS.md`, `PIPELINE_STATE.json`, and `latest_error.log` capture."""
+    state_path = posixpath.join(paths.logs, "PIPELINE_STATE.json")
+    st = update_pipeline_state(state_path, stage_name, "running")
+    write_status_files(paths.logs, stage_name, state_dict=st, locks_dir=paths.locks, extra_lines=extra_lines)
+    try:
+        result = fn()
+        metrics = result if isinstance(result, dict) else {}
+        st = update_pipeline_state(state_path, stage_name, "passed", key_metrics=metrics)
+        write_status_files(paths.logs, stage_name, state_dict=st, locks_dir=paths.locks, extra_lines=extra_lines)
+        return result
+    except Exception as exc:
+        tb = traceback.format_exc()
+        summary = f"{type(exc).__name__}: {str(exc)[:180]}"
+        st = update_pipeline_state(state_path, stage_name, "failed", error_summary=summary)
+        write_status_files(
+            paths.logs,
+            stage_name,
+            state_dict=st,
+            locks_dir=paths.locks,
+            extra_lines=extra_lines,
+            error_tb=tb,
+        )
+        raise
+
+
 @dataclass(frozen=True)
 class GraphDRPaths:
     """All persistent (Drive) and scratch (local VM) paths for GraphDR."""
