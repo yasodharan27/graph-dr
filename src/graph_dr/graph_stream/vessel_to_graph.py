@@ -246,6 +246,33 @@ def vessel_prob_to_graph(
     return make_graph_data(x=x_tensor, edge_index=edge_index, edge_attr=edge_attr, **extra)
 
 
+def build_single_graph_chunk(
+    image_ids: Sequence[str],
+    prob_loader: Callable[[str], np.ndarray],
+    chunk_path: str | Path,
+    total_images: int | None = None,
+    **graph_kwargs: Any,
+) -> Path:
+    """Build and atomically save one `graphs_chunk_XXXX.pt` file."""
+    chunk_path = Path(chunk_path)
+    chunk_path.parent.mkdir(parents=True, exist_ok=True)
+    if chunk_path.exists():
+        return chunk_path
+
+    t0 = time.time()
+    graphs = {}
+    for img_id in image_ids:
+        prob = prob_loader(img_id)
+        graphs[img_id] = vessel_prob_to_graph(prob, image_id=img_id, **graph_kwargs)
+
+    tmp = chunk_path.with_suffix(".tmp.pt")
+    torch.save(graphs, tmp)
+    os.replace(tmp, chunk_path)
+    denom = total_images if total_images is not None else len(image_ids)
+    print(f"[graphs] Saved {chunk_path.name} ({len(image_ids)} imgs, total={denom}) in {time.time() - t0:.1f}s", flush=True)
+    return chunk_path
+
+
 def cache_graphs_in_chunks(
     image_ids: Sequence[str],
     prob_loader: Callable[[str], np.ndarray],
@@ -262,24 +289,14 @@ def cache_graphs_in_chunks(
     for start in range(0, len(image_ids), chunk_size):
         chunk_idx = start // chunk_size
         chunk_path = out_dir / f"graphs_chunk_{chunk_idx:04d}.pt"
-        if chunk_path.exists():
-            saved_chunks.append(chunk_path)
-            continue
-
-        batch_ids = image_ids[start : start + chunk_size]
-        t0 = time.time()
-        graphs = {}
-        for img_id in batch_ids:
-            prob = prob_loader(img_id)
-            graphs[img_id] = vessel_prob_to_graph(prob, image_id=img_id, **graph_kwargs)
-
-        tmp = chunk_path.with_suffix(".tmp.pt")
-        torch.save(graphs, tmp)
-        os.replace(tmp, chunk_path)
+        if not chunk_path.exists():
+            batch_ids = image_ids[start : start + chunk_size]
+            build_single_graph_chunk(
+                batch_ids, prob_loader, chunk_path, total_images=len(image_ids), **graph_kwargs
+            )
+            if heartbeat_fn is not None:
+                heartbeat_fn()
         saved_chunks.append(chunk_path)
-        print(f"[graphs] Saved {chunk_path.name} ({min(start + chunk_size, len(image_ids))}/{len(image_ids)}) in {time.time() - t0:.1f}s")
-        if heartbeat_fn is not None:
-            heartbeat_fn()
 
     return saved_chunks
 
