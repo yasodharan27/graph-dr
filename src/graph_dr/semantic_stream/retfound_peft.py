@@ -1,11 +1,11 @@
 """RETFound ViT-Large/16 semantic stream with PEFT LoRA & gradient checkpointing.
 
 T4 16 GB VRAM safe:
-  - Loads official MAE fundus weights (`YukunZhou/RETFound_mae_natureCFP` / `RETFound_cfp_weights.pth`)
+  - Loads official MAE fundus weights (`YukunZhou/RETFound_mae_natureCFP` / `RETFound_mae_natureCFP.pth`)
   - Resizes semantic input to `img_size` (default 224x224; supports bicubic `pos_embed`
     interpolation if testing 384x384 later) while keeping 512x512 for LW-Net & vessel_to_graph
   - Freezes base weights, applies LoRA (`r=8` or `16`, `lora_alpha=16`, target modules `qkv`, `proj`)
-  - Enables gradient checkpointing
+  - Enables `timm` gradient checkpointing (`set_grad_checkpointing(True)`)
   - Projects patch tokens + CLS embedding to `embed_dim=256`
 """
 
@@ -17,6 +17,9 @@ import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+RETFOUND_HF_REPO = "YukunZhou/RETFound_mae_natureCFP"
+RETFOUND_WEIGHTS_FILENAME = "RETFound_mae_natureCFP.pth"
 
 
 def interpolate_pos_embed(pos_embed: torch.Tensor, target_num_patches: int) -> torch.Tensor:
@@ -113,6 +116,12 @@ class RETFoundLoRAEncoder(nn.Module):
             )
             self.backbone = get_peft_model(backbone, lora_cfg)
             feat_dim = backbone.embed_dim
+            trainable_p = sum(p.numel() for p in self.backbone.parameters() if p.requires_grad)
+            total_p = sum(p.numel() for p in self.backbone.parameters())
+            print(
+                f"[retfound] PEFT LoRA attached ({list(target_modules)}): "
+                f"trainable={trainable_p:,} / {total_p:,} ({100.0 * trainable_p / max(1, total_p):.2f}%)"
+            )
 
         self.cls_proj = nn.Sequential(
             nn.Linear(feat_dim, out_dim),
@@ -125,15 +134,24 @@ class RETFoundLoRAEncoder(nn.Module):
         )
 
     @staticmethod
-    def _load_retfound_weights(backbone: nn.Module, repo_id: str, token: str | None = None) -> None:
-        from huggingface_hub import hf_hub_download
+    def _load_retfound_weights(
+        backbone: nn.Module,
+        repo_id: str = RETFOUND_HF_REPO,
+        token: str | None = None,
+        ckpt_path_override: str | None = None,
+    ) -> tuple[int, int]:
+        if ckpt_path_override is not None:
+            ckpt_path = ckpt_path_override
+        else:
+            from huggingface_hub import hf_hub_download
 
-        tok = token or os.environ.get("HF_TOKEN")
-        ckpt_path = hf_hub_download(
-            repo_id=repo_id,
-            filename="RETFound_cfp_weights.pth",
-            token=tok,
-        )
+            tok = token or os.environ.get("HF_TOKEN")
+            ckpt_path = hf_hub_download(
+                repo_id=repo_id,
+                filename=RETFOUND_WEIGHTS_FILENAME,
+                token=tok,
+            )
+
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         state = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else ckpt
 
@@ -142,7 +160,14 @@ class RETFoundLoRAEncoder(nn.Module):
             target_patches = backbone.pos_embed.shape[1] - 1
             state["pos_embed"] = interpolate_pos_embed(state["pos_embed"], target_patches)
 
-        backbone.load_state_dict(state, strict=False)
+        load_res = backbone.load_state_dict(state, strict=False)
+        print(
+            f"[retfound] Loaded {RETFOUND_WEIGHTS_FILENAME}: "
+            f"missing_keys={len(load_res.missing_keys)}, "
+            f"unexpected_keys={len(load_res.unexpected_keys)}, "
+            f"pos_embed_loaded={'pos_embed' not in load_res.missing_keys}"
+        )
+        return len(load_res.missing_keys), len(load_res.unexpected_keys)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Resize to `(self.img_size, self.img_size)` if needed and return `(cls_embed, patch_tokens)`."""

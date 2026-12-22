@@ -142,7 +142,7 @@ def build_lwnet(checkpoint_path: str | Path | None = None, device: str | torch.d
     model = WNet(in_c=IN_CHANNELS, n_classes=NUM_CLASSES, layers=LAYERS,
                  conv_bridge=CONV_BRIDGE, shortcut=SHORTCUT, mode="eval")
     if checkpoint_path is not None:
-        ckpt = torch.load(str(checkpoint_path), map_location=dev, weights_only=True)
+        ckpt = torch.load(str(checkpoint_path), map_location=dev, weights_only=False)
         state = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
         model.load_state_dict(state)
     model.to(dev)

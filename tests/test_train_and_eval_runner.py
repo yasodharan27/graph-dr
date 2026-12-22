@@ -7,7 +7,13 @@ from graph_dr.eval_runner import run_certification_from_npz
 from graph_dr.fusion_head.corn_head import decode_corn_logits
 from graph_dr.ops.colab_runner import GraphDRPaths, load_configs
 from graph_dr.ops.manifests import QuarantineViolationError
-from graph_dr.semantic_stream.retfound_peft import RETFoundLoRAEncoder, interpolate_pos_embed
+from graph_dr.semantic_stream.retfound_peft import (
+    RETFOUND_HF_REPO,
+    RETFOUND_WEIGHTS_FILENAME,
+    RETFoundLoRAEncoder,
+    TinyStubViT,
+    interpolate_pos_embed,
+)
 from graph_dr.smoke_test import run_smoke_test
 from graph_dr.train import train_one_run
 
@@ -122,3 +128,20 @@ def test_smoke_test_cpu_stub_and_retfound_resize():
     pos_224 = torch.zeros(1, 197, 1024)
     pos_384 = interpolate_pos_embed(pos_224, target_num_patches=576)
     assert pos_384.shape == (1, 577, 1024)
+
+
+def test_retfound_filename_and_weights_only_false_loader(tmp_path):
+    assert RETFOUND_HF_REPO == "YukunZhou/RETFound_mae_natureCFP"
+    assert RETFOUND_WEIGHTS_FILENAME == "RETFound_mae_natureCFP.pth"
+
+    stub = TinyStubViT(img_size=224, embed_dim=64)
+    # Include a non-tensor metadata entry to verify weights_only=False handles MAE checkpoints
+    ckpt_path = tmp_path / RETFOUND_WEIGHTS_FILENAME
+    torch.save({"model": stub.state_dict(), "args": {"epochs": 800}}, ckpt_path)
+
+    stub_target = TinyStubViT(img_size=224, embed_dim=64)
+    n_missing, n_unexpected = RETFoundLoRAEncoder._load_retfound_weights(
+        stub_target, repo_id=RETFOUND_HF_REPO, ckpt_path_override=str(ckpt_path)
+    )
+    assert n_missing == 0
+    assert n_unexpected == 0
