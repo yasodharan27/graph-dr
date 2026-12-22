@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -266,6 +267,7 @@ def cache_graphs_in_chunks(
             continue
 
         batch_ids = image_ids[start : start + chunk_size]
+        t0 = time.time()
         graphs = {}
         for img_id in batch_ids:
             prob = prob_loader(img_id)
@@ -275,6 +277,7 @@ def cache_graphs_in_chunks(
         torch.save(graphs, tmp)
         os.replace(tmp, chunk_path)
         saved_chunks.append(chunk_path)
+        print(f"[graphs] Saved {chunk_path.name} ({min(start + chunk_size, len(image_ids))}/{len(image_ids)}) in {time.time() - t0:.1f}s")
         if heartbeat_fn is not None:
             heartbeat_fn()
 
