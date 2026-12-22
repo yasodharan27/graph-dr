@@ -3,6 +3,7 @@ import numpy as np
 from graph_dr.graph_stream.vessel_to_graph import (
     EDGE_FEAT_DIM,
     NODE_FEAT_DIM,
+    build_vessel_prob_loader,
     cache_graphs_in_chunks,
     vessel_prob_to_graph,
 )
@@ -57,3 +58,22 @@ def test_cache_graphs_in_chunks_resumable(tmp_path):
     chunks = cache_graphs_in_chunks(ids, lambda _: prob, tmp_path, chunk_size=2)
     assert len(chunks) == 2
     assert all(p.exists() for p in chunks)
+
+
+def test_build_vessel_prob_loader_npz_and_npy(tmp_path):
+    import pandas as pd
+
+    v_dir = tmp_path / "vessels"
+    v_dir.mkdir()
+    np.savez_compressed(v_dir / "ves_eyepacs_frames_train_000.npz", eyepacs_10_left=np.full((64, 64), 255, dtype=np.uint8))
+    np.save(v_dir / "ddr_img1.npy", np.full((64, 64), 0.5, dtype=np.float32))
+
+    df = pd.DataFrame({
+        "image_id": ["eyepacs_10_left", "ddr_img1"],
+        "dataset": ["eyepacs", "ddr"],
+        "source_kind": ["crop_npy_shard", "tar_member"],
+        "shard_path": ["/s/frames_train_000.npy", "/s/ddr.tar"],
+    })
+    loader = build_vessel_prob_loader(df, v_dir, local_tmp_dir=tmp_path / "tmp")
+    assert np.allclose(loader("eyepacs_10_left"), 1.0, atol=1e-4)
+    assert np.allclose(loader("ddr_img1"), 0.5, atol=1e-4)

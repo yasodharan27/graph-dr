@@ -279,3 +279,48 @@ def cache_graphs_in_chunks(
             heartbeat_fn()
 
     return saved_chunks
+
+
+def build_vessel_prob_loader(
+    df: Any,
+    vessel_cache_dir: str | Path,
+    local_tmp_dir: str | Path = "/content/tmp_vessels",
+) -> Callable[[str], np.ndarray]:
+    """Fast O(1) vessel probability loader avoiding per-image Drive FUSE `glob()`."""
+    import shutil
+    from graph_dr.frontend.preprocess import retry_io
+
+    v_dir = Path(vessel_cache_dir)
+    tmp_dir = Path(local_tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    npz_by_id: dict[str, str] = {}
+    if "source_kind" in df.columns and "shard_path" in df.columns:
+        for _, row in df.iterrows():
+            if row["source_kind"] == "crop_npy_shard" and row["shard_path"]:
+                npz_name = f"ves_{row['dataset']}_{Path(str(row['shard_path'])).stem}.npz"
+                npz_by_id[str(row["image_id"])] = npz_name
+
+    cache: dict[str, Any] = {"name": None, "data": None}
+
+    def _load(iid: str) -> np.ndarray:
+        npz_name = npz_by_id.get(iid)
+        if npz_name is not None:
+            if cache["name"] != npz_name:
+                src = v_dir / npz_name
+                dst = tmp_dir / npz_name
+                if not dst.exists():
+                    retry_io(lambda: shutil.copy2(str(src), str(dst)))
+                with np.load(dst) as z:
+                    cache["data"] = {k: z[k] for k in z.files}
+                cache["name"] = npz_name
+                try:
+                    dst.unlink()
+                except OSError:
+                    pass
+            return cache["data"][iid].astype(np.float32) / 255.0
+
+        npy_p = v_dir / f"{iid}.npy"
+        return retry_io(lambda: np.load(npy_p))
+
+    return _load
