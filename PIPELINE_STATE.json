@@ -1,9 +1,9 @@
 {
-  "current_stage": "01_vessels",
+  "current_stage": "02_graphs",
   "stages": {
     "00_iqa": {"status": "passed", "last_commit": "afa12bc", "attempts": 1, "last_error_summary": null, "key_metrics": {"total_rows": 42601, "aptos2019": 3651, "eyepacs": 35122, "ddr": 3725, "idrid": 103}, "updated_at": "2026-12-22T11:01:00Z"},
     "00b_smoke": {"status": "passed", "last_commit": "1f2c10e", "attempts": 1, "last_error_summary": null, "key_metrics": {"n_images": 20, "batch_size": 8, "peak_vram_gb": 1.7045}, "updated_at": "2026-12-22T11:06:23Z"},
-    "01_vessels": {"status": "pending", "last_commit": "ced52b5", "attempts": 0, "last_error_summary": null, "key_metrics": {}, "updated_at": null},
+    "01_vessels": {"status": "passed", "last_commit": "df740de", "attempts": 1, "last_error_summary": null, "key_metrics": {"vessel_files": 3868, "shards_npz": 40, "raw_npy": 3828}, "updated_at": "2026-12-22T12:26:12Z"},
     "02_graphs": {"status": "pending", "last_commit": "ced52b5", "attempts": 0, "last_error_summary": null, "key_metrics": {}, "updated_at": null},
     "03_train_A1_to_A4": {"status": "pending", "last_commit": "ced52b5", "attempts": 0, "last_error_summary": null, "key_metrics": {}, "updated_at": null},
     "04_certify_eval": {"status": "pending", "last_commit": "ced52b5", "attempts": 0, "last_error_summary": null, "key_metrics": {}, "updated_at": null},
