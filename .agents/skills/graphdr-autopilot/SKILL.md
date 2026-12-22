@@ -13,5 +13,6 @@ Follow these steps strictly using minimal tokens:
 4. **Triage & Fix:**
    - If the current stage status is `failed`: read `logs/latest_error.log` (max 60 lines), patch the root cause, add a regression unit test, run the affected `pytest` file, then run full `pytest -v`.
    - Update `PIPELINE_STATE.json`, `git commit`, and `git push origin main`.
+   - Update local gitignored `PROGRESS.md` whenever a major result or change happens.
    - If the current stage is CPU-only (`02_graphs` or `04_certify_eval`) and local inputs exist, run it locally.
 5. **Report:** Reply in <= 6 lines stating the status, fix/commit hash (if any), and which Colab notebook tab to run next.

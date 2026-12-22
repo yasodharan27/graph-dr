@@ -13,6 +13,7 @@
 3. Run only affected `pytest` files during fixes; run full `pytest -v` once before pushing.
 4. Keep responses concise; never dump huge tables or dicts.
 5. Commit and push to `origin/main` after every verified fix.
+6. Update local gitignored `PROGRESS.md` whenever a major result or change happens.
 
 ## Error Triage (Max 3 Repair Loops Before Escalating)
 - `transient_io` (Drive FUSE `Errno 5`): handled in Python via `retry_io` exponential backoff.

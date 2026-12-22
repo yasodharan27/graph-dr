@@ -13,3 +13,5 @@ build/
 *.keras
 *.parquet
 *.npz
+logs/
+PROGRESS.md
