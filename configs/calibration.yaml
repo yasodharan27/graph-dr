@@ -1,0 +1,28 @@
+# GraphDR Statistical Certification & Calibration Configuration (CPU-fast)
+
+ltt:
+  alphas: [0.05, 0.10, 0.15, 0.20]
+  deltas: [0.05, 0.10]
+  grid_start: 0.05
+  grid_step: 0.005
+  # Risk definitions:
+  # - "referable_error": error when binary referable DR (>=2) prediction disagrees with ground truth
+  # - "severe_ordinal_error": error when |pred_grade - true_grade| > 1
+  risk_definitions: ["referable_error", "severe_ordinal_error"]
+  n_resplits: 200
+  cal_frac: 0.5
+  seed: 42
+
+mondrian:
+  # Subgroups: IQA quality_tier (Good / Usable) x dataset/camera family
+  strata_columns: ["quality_tier", "dataset"]
+  allowed_tiers: ["Good", "Usable"]
+  min_cal_per_group: 20
+
+ordinal_cp:
+  # Target coverage levels 1 - alpha
+  coverage_targets: [0.85, 0.90, 0.95]
+  # Contiguous ordinal interval [l(x), u(x)] subseteq {0, 1, 2, 3, 4}
+  num_grades: 5
+  n_bootstrap: 2000
+  bootstrap_seed: 2026

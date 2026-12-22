@@ -1,0 +1,84 @@
+# GraphDR Experiment & Ablation Matrix Configuration
+# Designed for Tesla T4 (16 GB VRAM) safety using FP16 AMP, gradient checkpointing, and gradient accumulation.
+
+seeds: [42, 123, 2026]
+
+datasets:
+  train_sources: ["aptos2019", "eyepacs"]
+  joint_sampling_ratio:
+    aptos2019: 1
+    eyepacs: 2
+  quarantined: ["messidor2"]   # NEVER loaded in training, validation, or calibration
+  external_val: ["idrid"]
+
+preprocessing:
+  gamma: 1.2
+  clahe_clip_limit: 2.0
+  clahe_tile_grid: [8, 8]
+  crop_grey_threshold: 12
+  crop_lit_fraction: 0.02
+  crop_min_box_fraction: 0.10
+  image_size: 512
+
+vessel_graph:
+  binarize_threshold: 0.4196
+  min_object_size: 32
+  chunk_size: 1000
+  branching_radius_px: 32.0
+  node_in_dim: 6     # [x_norm, y_norm, degree, caliber, mean_prob, branching_density]
+  edge_in_dim: 5     # [euclid_len, arc_len, tortuosity, mean_caliber, mean_prob]
+  graph_embed_dim: 256
+
+semantic_stream:
+  backbone: "vit_large_patch16_224"
+  retfound_hf_repo: "YukunZhou/RETFound_mae_natureCFP"
+  lora_r: 8
+  lora_alpha: 16
+  lora_dropout: 0.05
+  lora_target_modules: ["qkv", "proj"]
+  grad_checkpointing: true
+  embed_dim: 256
+
+phase_at:
+  enabled_for: ["A2_retfound_phaseat", "A4_full_dual_stream"]
+  epsilon: 0.15
+  steps: 1
+  step_size: 0.15
+  clean_loss_weight: 0.5
+
+training:
+  num_grades: 5
+  num_thresholds: 4
+  batch_size: 8
+  grad_accum_steps: 4          # effective batch size = 32
+  amp_dtype: "float16"
+  epochs: 20
+  lr_backbone_lora: 1.0e-4
+  lr_head_and_graph: 3.0e-4
+  weight_decay: 0.05
+  early_stopping_patience: 6
+  num_workers: 2
+  # Pre-registered APTOS2019 training inverse-sqrt class weights (normalized sum p_c * w_c = 1)
+  corn_class_weights: [0.6929, 1.5304, 0.9315, 2.1217, 1.7139]
+
+ablations:
+  A1_retfound_lora:
+    use_semantic: true
+    use_phase_at: false
+    use_graph: false
+    description: "RETFound ViT-L/16 + LoRA + CORN head"
+  A2_retfound_phaseat:
+    use_semantic: true
+    use_phase_at: true
+    use_graph: false
+    description: "RETFound ViT-L/16 + LoRA + PhaseAT + CORN head"
+  A3_gat_only:
+    use_semantic: false
+    use_phase_at: false
+    use_graph: true
+    description: "Vessel-topology GATv2 encoder + CORN head"
+  A4_full_dual_stream:
+    use_semantic: true
+    use_phase_at: true
+    use_graph: true
+    description: "Full Dual-Stream (RETFound-LoRA + PhaseAT + GATv2 + Cross-Modal Fusion + CORN)"

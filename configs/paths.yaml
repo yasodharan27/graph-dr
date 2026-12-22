@@ -1,0 +1,35 @@
+# GraphDR Path Configuration
+# STRICT ISOLATION: old_dr_drive_root is strictly READ-ONLY.
+# All new outputs, manifests, caches, checkpoints, locks, and results go under drive_root (/content/drive/MyDrive/GraphDR/).
+
+paths:
+  drive_root: "/content/drive/MyDrive/GraphDR"
+  local_root: "/content/graph_dr_work"
+
+  # Read-only references from the old DiabeticRetinopathy project
+  old_dr_drive_root: "/content/drive/MyDrive/DiabeticRetinopathy"
+  iqa_model_path: "/content/drive/MyDrive/DiabeticRetinopathy/exported_models/IQA/best_model.keras"
+  vessel_model_path: "/content/drive/MyDrive/DiabeticRetinopathy/exported_models/VesselSegmentation/best_model.pth"
+
+  # Read-only raw datasets (must always point to raw/, never processed/)
+  raw_datasets:
+    aptos2019: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/APTOS2019/raw"
+    eyepacs: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/EyePACS/raw"
+    idrid: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/IDRiD/raw"
+    messidor2: "/content/drive/MyDrive/DiabeticRetinopathy/datasets/Messidor2/raw"
+
+  # New GraphDR writable subfolders (created under drive_root)
+  manifests_dir: "manifests"
+  cache_dir: "cache"
+  preprocessed_cache_dir: "cache/preprocessed"
+  vessel_cache_dir: "cache/vessels"
+  graph_cache_dir: "cache/graphs"
+  checkpoints_dir: "checkpoints"
+  locks_dir: "locks"
+  logs_dir: "logs"
+  results_dir: "results"
+
+ops:
+  stale_lock_minutes: 15
+  confirm_wait_seconds: 3.0
+  heartbeat_interval_seconds: 120
