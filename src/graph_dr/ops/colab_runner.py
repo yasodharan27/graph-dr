@@ -191,8 +191,9 @@ def run_stage_with_logging(
     write_status_files(paths.logs, stage_name, state_dict=st, locks_dir=paths.locks, extra_lines=extra_lines)
     try:
         result = fn()
-        metrics = result if isinstance(result, dict) else {}
-        st = update_pipeline_state(state_path, stage_name, "passed", key_metrics=metrics)
+        metrics = dict(result) if isinstance(result, dict) else {}
+        next_status = str(metrics.pop("_stage_status", "passed"))
+        st = update_pipeline_state(state_path, stage_name, next_status, key_metrics=metrics)
         write_status_files(paths.logs, stage_name, state_dict=st, locks_dir=paths.locks, extra_lines=extra_lines)
         return result
     except Exception as exc:

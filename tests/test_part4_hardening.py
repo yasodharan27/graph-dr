@@ -299,3 +299,9 @@ def test_pinned_val_shards_and_a3_skips_images(tmp_path):
     assert m_csv.exists()
     header = m_csv.read_text(encoding="utf-8").splitlines()[0]
     assert "data_wait_s" in header and "shard_copies" in header
+
+    # Partial stage completion keeps status='running' instead of 'passed'
+    st_res = run_stage_with_logging("03_train_A1_to_A4", lambda: {"_stage_status": "running", "done_count": 1, "total_jobs": 12}, paths)
+    assert st_res["done_count"] == 1
+    ps = json.loads((tmp_path / "GraphDR" / "logs" / "PIPELINE_STATE.json").read_text(encoding="utf-8"))
+    assert ps["stages"]["03_train_A1_to_A4"]["status"] == "running"
