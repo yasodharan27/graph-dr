@@ -136,6 +136,8 @@ class GraphDRDataset(Dataset):
         graph_lookup: dict[str, Any] | None = None,
         img_size: int = 224,
         shard_reader: ShardFrameReader | None = None,
+        use_images: bool = True,
+        pin_shards: bool = False,
     ):
         assert_no_quarantined(df, context="GraphDRDataset")
         self.df = df.reset_index(drop=True)
@@ -143,6 +145,8 @@ class GraphDRDataset(Dataset):
         self.graph_lookup = graph_lookup or {}
         self.img_size = img_size
         self.shard_reader = shard_reader
+        self.use_images = use_images
+        self.pin_shards = pin_shards
 
     def __len__(self) -> int:
         return len(self.df)
@@ -152,12 +156,14 @@ class GraphDRDataset(Dataset):
         img_id = str(row["image_id"])
         grade = int(row["grade"])
 
-        if (
+        if not self.use_images:
+            img_t = torch.empty((0,), dtype=torch.float32)
+        elif (
             self.shard_reader is not None
             and row.get("source_kind") == "crop_npy_shard"
             and pd.notna(row.get("shard_path"))
         ):
-            rgb_f = self.shard_reader.read_frame_rgb01(str(row["shard_path"]), int(row["shard_index"]))
+            rgb_f = self.shard_reader.read_frame_rgb01(str(row["shard_path"]), int(row["shard_index"]), pin=self.pin_shards)
             if rgb_f.shape[:2] != (self.img_size, self.img_size):
                 rgb_f = cv2.resize(rgb_f, (self.img_size, self.img_size), interpolation=cv2.INTER_AREA)
             img_t = torch.from_numpy(rgb_f).permute(2, 0, 1).float()
@@ -186,7 +192,7 @@ class GraphDRDataset(Dataset):
 
 def collate_graph_dr_batch(items: list[tuple[torch.Tensor, Any, int, str]]) -> dict[str, Any]:
     """Collate `(img, graph, grade, image_id)` tuples into a batched dict."""
-    imgs = torch.stack([it[0] for it in items], dim=0)
+    imgs = torch.stack([it[0] for it in items], dim=0) if items[0][0].numel() > 0 else None
     grades = torch.tensor([it[2] for it in items], dtype=torch.long)
     image_ids = [it[3] for it in items]
 
@@ -275,7 +281,7 @@ def evaluate_loader(model: GraphDRModel, loader: DataLoader, device: torch.devic
     for batch in loader:
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
             logits = model(
-                images=batch["images"].to(device, non_blocking=True),
+                images=batch["images"].to(device, non_blocking=True) if batch["images"] is not None else None,
                 graph_x=batch["graph_x"].to(device, non_blocking=True),
                 graph_edge_index=batch["graph_edge_index"].to(device, non_blocking=True),
                 graph_edge_attr=batch["graph_edge_attr"].to(device, non_blocking=True),
@@ -327,11 +333,12 @@ def train_one_run(
     if "quality_tier" in val_df.columns:
         print(f"[train] Val quality_tier counts: {val_df['quality_tier'].value_counts(dropna=False).to_dict()}")
 
+    use_images = bool(ab_cfg["use_semantic"])
     local_g_dir = str(Path(paths.local_root) / "local_graphs")
     graph_lookup = load_graph_lookup(paths.graph_cache, local_graph_dir=local_g_dir) if ab_cfg["use_graph"] else {}
     img_size = int(exp["semantic_stream"].get("img_size", 224))
-    shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2)
-    train_ds = GraphDRDataset(train_df, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader)
+    shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2) if use_images else None
+    train_ds = GraphDRDataset(train_df, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader, use_images=use_images, pin_shards=False)
 
     aptos_val_df = val_df[val_df["dataset"].str.lower() == "aptos2019"].reset_index(drop=True)
     eyepacs_val_df = val_df[val_df["dataset"].str.lower() == "eyepacs"].reset_index(drop=True)
@@ -343,7 +350,7 @@ def train_one_run(
     val_loaders = {}
     for name, df_sub in (("aptos2019", aptos_val_df), ("eyepacs", eyepacs_val_df)):
         if not df_sub.empty:
-            ds_sub = GraphDRDataset(df_sub, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader)
+            ds_sub = GraphDRDataset(df_sub, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader, use_images=use_images, pin_shards=True)
             val_loaders[name] = DataLoader(ds_sub, batch_size=bs, shuffle=False, num_workers=nw, collate_fn=collate_graph_dr_batch)
 
     model = build_model_from_config(cfg, ablation, use_stub=use_stub).to(device)
@@ -401,10 +408,12 @@ def train_one_run(
     metrics_csv.parent.mkdir(parents=True, exist_ok=True)
     if not metrics_csv.exists():
         with open(metrics_csv, "w", newline="", encoding="utf-8") as fh:
-            csv.writer(fh).writerow(["epoch", "train_loss", "aptos_val_qwk", "eyepacs_val_qwk", "mean_val_qwk", "epoch_sec", "peak_vram_gb"])
+            csv.writer(fh).writerow(["epoch", "train_loss", "aptos_val_qwk", "eyepacs_val_qwk", "mean_val_qwk", "epoch_sec", "data_wait_s", "fwd_bwd_s", "val_s", "shard_copies", "peak_vram_gb"])
 
     for epoch in range(start_epoch, total_epochs):
         ep_t0 = time.time()
+        if shard_reader is not None:
+            shard_reader.reset_copy_count()
         if use_amp:
             torch.cuda.reset_peak_memory_stats(device)
         has_both = (
@@ -422,13 +431,18 @@ def train_one_run(
         optimizer.zero_grad(set_to_none=True)
         running_loss = 0.0
         steps_done = 0
+        data_wait_s = 0.0
+        fwd_bwd_s = 0.0
+        t_iter = time.time()
 
         try:
             for step, batch in enumerate(train_loader):
+                data_wait_s += time.time() - t_iter
                 if max_steps_per_epoch is not None and step >= max_steps_per_epoch:
                     break
 
-                imgs = batch["images"].to(device, non_blocking=True)
+                t_comp = time.time()
+                imgs = batch["images"].to(device, non_blocking=True) if batch["images"] is not None else None
                 gx = batch["graph_x"].to(device, non_blocking=True)
                 gei = batch["graph_edge_index"].to(device, non_blocking=True)
                 gea = batch["graph_edge_attr"].to(device, non_blocking=True)
@@ -474,6 +488,8 @@ def train_one_run(
 
                 if heartbeat_fn is not None and (step + 1) % 50 == 0:
                     heartbeat_fn()
+                fwd_bwd_s += time.time() - t_comp
+                t_iter = time.time()
         except RuntimeError as exc:
             if classify_error(exc) == "cuda_oom":
                 record_oom_override(paths.logs, bs, accum)
@@ -481,10 +497,13 @@ def train_one_run(
                     torch.cuda.empty_cache()
             raise
 
+        t_val = time.time()
         val_by_ds: dict[str, float] = {}
         for ds_name, v_loader in val_loaders.items():
             m = evaluate_loader(model, v_loader, device)
             val_by_ds[ds_name] = float(m["qwk"])
+        val_s = time.time() - t_val
+        shard_copies = shard_reader.reset_copy_count() if shard_reader is not None else 0
         mean_val_qwk = float(np.mean(list(val_by_ds.values()))) if val_by_ds else 0.0
         scheduler.step(mean_val_qwk)
 
@@ -518,9 +537,9 @@ def train_one_run(
         ap_qwk = val_by_ds.get("aptos2019", float("nan"))
         ep_qwk = val_by_ds.get("eyepacs", float("nan"))
         with open(metrics_csv, "a", newline="", encoding="utf-8") as fh:
-            csv.writer(fh).writerow([epoch + 1, f"{avg_loss:.4f}", f"{ap_qwk:.4f}", f"{ep_qwk:.4f}", f"{mean_val_qwk:.4f}", f"{ep_sec:.1f}", f"{peak_vram:.2f}"])
+            csv.writer(fh).writerow([epoch + 1, f"{avg_loss:.4f}", f"{ap_qwk:.4f}", f"{ep_qwk:.4f}", f"{mean_val_qwk:.4f}", f"{ep_sec:.1f}", f"{data_wait_s:.1f}", f"{fwd_bwd_s:.1f}", f"{val_s:.1f}", shard_copies, f"{peak_vram:.2f}"])
 
-        print(f"[train] {ablation} seed={seed} epoch={epoch+1}/{total_epochs} loss={avg_loss:.4f} val_qwk={mean_val_qwk:.4f} best={best_qwk:.4f} ({ep_sec:.1f}s)", flush=True)
+        print(f"[train] {ablation} seed={seed} epoch={epoch+1}/{total_epochs} loss={avg_loss:.4f} val_qwk={mean_val_qwk:.4f} best={best_qwk:.4f} | {ep_sec:.1f}s (data={data_wait_s:.1f}s fwd={fwd_bwd_s:.1f}s val={val_s:.1f}s copies={shard_copies})", flush=True)
         write_status_files(
             paths.logs,
             "03_train_A1_to_A4",

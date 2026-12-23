@@ -242,3 +242,60 @@ def test_shard_grouped_sampler_graph_norm_and_state_merge(tmp_path):
     st_p = tmp_path / "PIPELINE_STATE.json"
     st = update_pipeline_state(st_p, "03_train_A1_to_A4", "running")
     assert "00_iqa" in st["stages"] and st["stages"]["00_iqa"]["status"] == "passed"
+
+
+def test_pinned_val_shards_and_a3_skips_images(tmp_path):
+    from graph_dr.train import train_one_run
+
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    p_val = shards_dir / "frames_val_000.npy"
+    p_tr0 = shards_dir / "frames_train_000.npy"
+    p_tr1 = shards_dir / "frames_train_001.npy"
+    np.save(p_val, np.full((1, 512, 512, 3), 0.3, dtype=np.float16))
+    np.save(p_tr0, np.full((1, 512, 512, 3), 0.4, dtype=np.float16))
+    np.save(p_tr1, np.full((1, 512, 512, 3), 0.5, dtype=np.float16))
+
+    reader = ShardFrameReader(tmp_path / "tmp_shards", max_cached_shards=1)
+    reader.read_frame_rgb01(p_val, 0, pin=True)
+    reader.read_frame_rgb01(p_tr0, 0, pin=False)
+    reader.read_frame_rgb01(p_tr1, 0, pin=False)
+    assert reader.copy_count == 3
+    # Re-reading pinned val shard does NOT copy again
+    reader.read_frame_rgb01(p_val, 0, pin=True)
+    assert reader.copy_count == 3
+
+    # A3_gat_only must not touch .npy shards even if shard_path points to a missing file
+    cfg = load_configs()
+    cfg["paths"]["paths"]["drive_root"] = str(tmp_path / "GraphDR")
+    cfg["paths"]["paths"]["local_root"] = str(tmp_path / "work")
+    cfg["paths"]["paths"]["local_tmp_shards"] = str(tmp_path / "tmp_shards2")
+    cfg["paths"]["paths"]["local_ddr_raw"] = str(tmp_path / "ddr_raw")
+    paths = get_paths(cfg).ensure()
+
+    train_df = pd.DataFrame({
+        "image_id": ["a1", "e1"],
+        "dataset": ["aptos2019", "eyepacs"],
+        "split": ["train", "train"],
+        "source_kind": ["crop_npy_shard", "crop_npy_shard"],
+        "shard_path": ["/nonexistent/shard0.npy", "/nonexistent/shard1.npy"],
+        "shard_index": [0, 0],
+        "raw_path": [None, None],
+        "grade": [0, 2],
+    })
+    val_df = pd.DataFrame({
+        "image_id": ["v1"],
+        "dataset": ["aptos2019"],
+        "split": ["val"],
+        "source_kind": ["crop_npy_shard"],
+        "shard_path": ["/nonexistent/val0.npy"],
+        "shard_index": [0],
+        "raw_path": [None],
+        "grade": [1],
+    })
+    res = train_one_run(cfg, paths, "A3_gat_only", seed=42, train_df=train_df, val_df=val_df, use_stub=True, max_epochs=1, max_steps_per_epoch=1)
+    assert res["ablation"] == "A3_gat_only"
+    m_csv = tmp_path / "GraphDR" / "logs" / "metrics_A3_gat_only_seed42.csv"
+    assert m_csv.exists()
+    header = m_csv.read_text(encoding="utf-8").splitlines()[0]
+    assert "data_wait_s" in header and "shard_copies" in header

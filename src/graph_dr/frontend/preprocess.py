@@ -187,12 +187,40 @@ class ShardFrameReader:
         self.local_cache_dir.mkdir(parents=True, exist_ok=True)
         self.max_cached_shards = max(1, int(max_cached_shards))
         self._cached: OrderedDict[str, tuple[Path, np.ndarray]] = OrderedDict()
+        self._pinned: dict[str, tuple[Path, np.ndarray]] = {}
+        self.copy_count: int = 0
 
-    def _get_shard_array(self, shard_path: str | Path) -> np.ndarray:
+    def reset_copy_count(self) -> int:
+        c = self.copy_count
+        self.copy_count = 0
+        return c
+
+    def _load_local_mmap(self, shard_path: str | Path) -> tuple[Path, np.ndarray]:
+        src = Path(shard_path)
+        local_file = self.local_cache_dir / f"{src.parent.parent.name}_{src.name}"
+        if not local_file.exists():
+            retry_io(lambda: shutil.copy2(str(src), str(local_file)))
+            self.copy_count += 1
+
+        arr = np.load(local_file, mmap_mode="r")
+        if arr.ndim != 4 or arr.shape[1:] != (512, 512, 3):
+            raise ValueError(f"Unexpected shard shape {arr.shape} in {shard_path}")
+        if arr.dtype not in (np.float16, np.float32):
+            raise ValueError(f"Unexpected shard dtype {arr.dtype} in {shard_path}; expected float16/float32 RGB [0, 1]")
+        return local_file, arr
+
+    def _get_shard_array(self, shard_path: str | Path, pin: bool = False) -> np.ndarray:
         key = str(shard_path)
+        if key in self._pinned:
+            return self._pinned[key][1]
         if key in self._cached:
             self._cached.move_to_end(key)
             return self._cached[key][1]
+
+        if pin:
+            local_file, arr = self._load_local_mmap(shard_path)
+            self._pinned[key] = (local_file, arr)
+            return arr
 
         while len(self._cached) >= self.max_cached_shards:
             _, (old_local, old_arr) = self._cached.popitem(last=False)
@@ -208,23 +236,13 @@ class ShardFrameReader:
                 except OSError:
                     pass
 
-        src = Path(shard_path)
-        local_file = self.local_cache_dir / f"{src.parent.parent.name}_{src.name}"
-        if not local_file.exists():
-            retry_io(lambda: shutil.copy2(str(src), str(local_file)))
-
-        arr = np.load(local_file, mmap_mode="r")
-        if arr.ndim != 4 or arr.shape[1:] != (512, 512, 3):
-            raise ValueError(f"Unexpected shard shape {arr.shape} in {shard_path}")
-        if arr.dtype not in (np.float16, np.float32):
-            raise ValueError(f"Unexpected shard dtype {arr.dtype} in {shard_path}; expected float16/float32 RGB [0, 1]")
-
+        local_file, arr = self._load_local_mmap(shard_path)
         self._cached[key] = (local_file, arr)
         return arr
 
-    def read_frame_rgb01(self, shard_path: str | Path, shard_index: int) -> np.ndarray:
+    def read_frame_rgb01(self, shard_path: str | Path, shard_index: int, pin: bool = False) -> np.ndarray:
         """Return `(512, 512, 3)` `float32` RGB frame in `[0.0, 1.0]`."""
-        arr = self._get_shard_array(shard_path)
+        arr = self._get_shard_array(shard_path, pin=pin)
         frame = np.asarray(arr[int(shard_index)], dtype=np.float32)
         fmin, fmax = float(frame.min()), float(frame.max())
         if fmin < -1e-4 or fmax > 1.0 + 1e-4:
