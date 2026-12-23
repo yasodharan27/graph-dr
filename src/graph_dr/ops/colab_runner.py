@@ -212,7 +212,16 @@ def run_stage_with_logging(
     try:
         result = fn()
         metrics = dict(result) if isinstance(result, dict) else {}
-        next_status = str(metrics.pop("_stage_status", "passed"))
+        if "_stage_status" in metrics:
+            next_status = str(metrics.pop("_stage_status"))
+        elif stage_name == "03_train_A1_to_A4":
+            exp_cfg = load_configs().get("experiments", {})
+            all_jobs = [f"{ab}/seed_{s}" for ab in exp_cfg.get("ablations", {}) for s in exp_cfg.get("seeds", [])]
+            done_jobs = [j for j in all_jobs if (Path(paths.checkpoints) / j / "DONE.json").exists()]
+            next_status = "passed" if (all_jobs and len(done_jobs) == len(all_jobs)) else "running"
+            metrics = {"done_count": len(done_jobs), "total_jobs": len(all_jobs), "completed_jobs": done_jobs}
+        else:
+            next_status = "passed"
         st = update_pipeline_state(state_path, stage_name, next_status, key_metrics=metrics)
         write_status_files(paths.logs, stage_name, state_dict=st, locks_dir=paths.locks, extra_lines=extra_lines)
         return result

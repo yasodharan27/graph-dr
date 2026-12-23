@@ -361,3 +361,79 @@ def test_write_json_and_refresh_lock_fuse_resilience(tmp_path, monkeypatch):
     # 3. refresh_lock treats OSError/FileNotFoundError as non-fatal
     monkeypatch.setattr(colab_runner, "_write_lock", lambda p: (_ for _ in ()).throw(FileNotFoundError("FUSE lag")))
     colab_runner.refresh_lock(target)  # must not raise
+
+
+def test_shard_reuse_aptos_pin_fallback_and_legacy_stage_status(tmp_path, monkeypatch, capsys):
+    import shutil
+    from collections import namedtuple
+    from graph_dr.ops.colab_runner import run_stage_with_logging
+    from graph_dr.train import train_one_run
+
+    # 1. ShardFrameReader reuses existing local file with matching byte size and logs diagnostics
+    shards_dir = tmp_path / "shards_reuse"
+    shards_dir.mkdir()
+    p_ap = shards_dir / "frames_train_000.npy"
+    np.save(p_ap, np.full((1, 512, 512, 3), 0.4, dtype=np.float16))
+
+    cache_dir = tmp_path / "cache_reuse"
+    reader = ShardFrameReader(cache_dir, max_cached_shards=1)
+    reader.read_frame_rgb01(p_ap, 0, pin=True)
+    out_log = capsys.readouterr().out
+    assert "[shard] copy frames_train_000.npy" in out_log and "MB/s" in out_log and "free=" in out_log
+    assert reader.copy_count == 1
+
+    # New reader against same cache_dir reuses exact-size local file (0 copies)
+    reader2 = ShardFrameReader(cache_dir, max_cached_shards=1)
+    reader2.read_frame_rgb01(p_ap, 0, pin=True)
+    assert reader2.copy_count == 0
+    reader.close()
+    reader2.close()
+
+    # Corrupt byte size -> triggers re-copy
+    local_copy = list(cache_dir.glob("*.npy"))[0]
+    local_copy.write_bytes(b"short")
+    reader3 = ShardFrameReader(cache_dir, max_cached_shards=1)
+    reader3.read_frame_rgb01(p_ap, 0, pin=True)
+    assert reader3.copy_count == 1
+    reader3.close()
+
+    # 2. Low free disk (< 15 GB) warns and falls back to rotating APTOS shards without crashing
+    cfg = load_configs()
+    cfg["paths"]["paths"]["drive_root"] = str(tmp_path / "GraphDR")
+    cfg["paths"]["paths"]["local_root"] = str(tmp_path / "work")
+    cfg["paths"]["paths"]["local_tmp_shards"] = str(tmp_path / "tmp_lowdisk")
+    cfg["paths"]["paths"]["local_ddr_raw"] = str(tmp_path / "ddr_raw")
+    paths = get_paths(cfg).ensure()
+
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: Usage(100 * 1024**3, 95 * 1024**3, 5 * 1024**3))
+
+    train_df = pd.DataFrame({
+        "image_id": ["a1", "e1"],
+        "dataset": ["aptos2019", "eyepacs"],
+        "split": ["train", "train"],
+        "source_kind": ["crop_npy_shard", "crop_npy_shard"],
+        "shard_path": [str(p_ap), str(p_ap)],
+        "shard_index": [0, 0],
+        "raw_path": [None, None],
+        "grade": [0, 2],
+    })
+    val_df = pd.DataFrame({
+        "image_id": ["v1"],
+        "dataset": ["aptos2019"],
+        "split": ["val"],
+        "source_kind": ["crop_npy_shard"],
+        "shard_path": [str(p_ap)],
+        "shard_index": [0],
+        "raw_path": [None],
+        "grade": [1],
+    })
+    train_one_run(cfg, paths, "A1_retfound_lora", seed=42, train_df=train_df, val_df=val_df, use_stub=True, max_epochs=1, max_steps_per_epoch=1)
+    assert "rotating APTOS2019 train shards" in capsys.readouterr().out
+
+    # 3. Even a legacy notebook caller returning {"runs": 9} keeps 03_train_A1_to_A4 as "running" until 12/12 DONE.json
+    run_stage_with_logging("03_train_A1_to_A4", lambda: {"runs": 9}, paths)
+    ps = json.loads((tmp_path / "GraphDR" / "logs" / "PIPELINE_STATE.json").read_text(encoding="utf-8"))
+    assert ps["stages"]["03_train_A1_to_A4"]["status"] == "running"
+    assert ps["stages"]["03_train_A1_to_A4"]["key_metrics"]["done_count"] == 1
+    assert ps["stages"]["03_train_A1_to_A4"]["key_metrics"]["total_jobs"] == 12

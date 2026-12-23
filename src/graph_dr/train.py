@@ -138,6 +138,7 @@ class GraphDRDataset(Dataset):
         shard_reader: ShardFrameReader | None = None,
         use_images: bool = True,
         pin_shards: bool = False,
+        pin_datasets: tuple[str, ...] = (),
     ):
         assert_no_quarantined(df, context="GraphDRDataset")
         self.df = df.reset_index(drop=True)
@@ -147,6 +148,7 @@ class GraphDRDataset(Dataset):
         self.shard_reader = shard_reader
         self.use_images = use_images
         self.pin_shards = pin_shards
+        self.pin_datasets = {d.strip().lower() for d in pin_datasets}
 
     def __len__(self) -> int:
         return len(self.df)
@@ -163,7 +165,8 @@ class GraphDRDataset(Dataset):
             and row.get("source_kind") == "crop_npy_shard"
             and pd.notna(row.get("shard_path"))
         ):
-            rgb_f = self.shard_reader.read_frame_rgb01(str(row["shard_path"]), int(row["shard_index"]), pin=self.pin_shards)
+            should_pin = self.pin_shards or (str(row.get("dataset", "")).strip().lower() in self.pin_datasets)
+            rgb_f = self.shard_reader.read_frame_rgb01(str(row["shard_path"]), int(row["shard_index"]), pin=should_pin)
             if rgb_f.shape[:2] != (self.img_size, self.img_size):
                 rgb_f = cv2.resize(rgb_f, (self.img_size, self.img_size), interpolation=cv2.INTER_AREA)
             img_t = torch.from_numpy(rgb_f).permute(2, 0, 1).float()
@@ -338,7 +341,26 @@ def train_one_run(
     graph_lookup = load_graph_lookup(paths.graph_cache, local_graph_dir=local_g_dir) if ab_cfg["use_graph"] else {}
     img_size = int(exp["semantic_stream"].get("img_size", 224))
     shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2, on_copy_fn=heartbeat_fn) if use_images else None
-    train_ds = GraphDRDataset(train_df, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader, use_images=use_images, pin_shards=False)
+
+    pin_train_datasets: tuple[str, ...] = ()
+    if use_images:
+        free_gb = shutil.disk_usage(paths.local_tmp_shards).free / (1024.0 ** 3)
+        if free_gb >= 15.0:
+            pin_train_datasets = ("aptos2019",)
+            print(f"[train] Local disk free={free_gb:.1f}GB >= 15.0GB: pinning APTOS2019 train shards.", flush=True)
+        else:
+            print(f"[train] warn: Local disk free={free_gb:.1f}GB < 15.0GB; rotating APTOS2019 train shards.", flush=True)
+
+    train_ds = GraphDRDataset(
+        train_df,
+        paths.preprocessed_cache,
+        graph_lookup,
+        img_size=img_size,
+        shard_reader=shard_reader,
+        use_images=use_images,
+        pin_shards=False,
+        pin_datasets=pin_train_datasets,
+    )
 
     aptos_val_df = val_df[val_df["dataset"].str.lower() == "aptos2019"].reset_index(drop=True)
     eyepacs_val_df = val_df[val_df["dataset"].str.lower() == "eyepacs"].reset_index(drop=True)
@@ -594,3 +616,22 @@ def run_ablation_queue(
         target_job_id=target_id,
         stale_minutes=stale_min,
     )
+
+
+def run_ablation_stage(
+    cfg: dict[str, Any],
+    paths: GraphDRPaths,
+    run_action: str = "status",
+    target_ablation: str | None = None,
+    target_seed: int | None = None,
+) -> dict[str, Any]:
+    """Run ablation queue and report partial vs full (12/12) stage status."""
+    run_ablation_queue(cfg, paths, run_action=run_action, target_ablation=target_ablation, target_seed=target_seed)
+    all_jobs = [f"{ab}/seed_{s}" for ab in cfg["experiments"]["ablations"] for s in cfg["experiments"]["seeds"]]
+    done_jobs = [j for j in all_jobs if (Path(paths.checkpoints) / j / "DONE.json").exists()]
+    return {
+        "_stage_status": "passed" if len(done_jobs) == len(all_jobs) else "running",
+        "done_count": len(done_jobs),
+        "total_jobs": len(all_jobs),
+        "completed_jobs": done_jobs,
+    }

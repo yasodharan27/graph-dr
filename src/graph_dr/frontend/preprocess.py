@@ -192,7 +192,7 @@ class ShardFrameReader:
         self.local_cache_dir.mkdir(parents=True, exist_ok=True)
         self.max_cached_shards = max(1, int(max_cached_shards))
         self._cached: OrderedDict[str, tuple[Path, np.ndarray]] = OrderedDict()
-        self._pinned: dict[str, tuple[Path, np.ndarray]] = {}
+        self._pinned_files: set[Path] = set()
         self.copy_count: int = 0
         self.on_copy_fn = on_copy_fn
 
@@ -201,14 +201,39 @@ class ShardFrameReader:
         self.copy_count = 0
         return c
 
-    def _load_local_mmap(self, shard_path: str | Path) -> tuple[Path, np.ndarray]:
+    def close(self) -> None:
+        """Close all open mmap handles."""
+        while self._cached:
+            _, (_, old_arr) = self._cached.popitem(last=False)
+            try:
+                if hasattr(old_arr, "_mmap") and old_arr._mmap is not None:
+                    old_arr._mmap.close()
+            except Exception:
+                pass
+            del old_arr
+
+    def _load_local_mmap(self, shard_path: str | Path, pin: bool = False) -> tuple[Path, np.ndarray]:
         src = Path(shard_path)
         local_file = self.local_cache_dir / f"{src.parent.parent.name}_{src.name}"
-        if not local_file.exists():
+        if pin:
+            self._pinned_files.add(local_file)
+
+        src_size = src.stat().st_size if src.exists() else -1
+        needs_copy = not local_file.exists() or (src_size >= 0 and local_file.stat().st_size != src_size)
+        if needs_copy:
             if self.on_copy_fn is not None:
                 self.on_copy_fn()
+            t0 = time.time()
             retry_io(lambda: shutil.copy2(str(src), str(local_file)))
+            copy_s = time.time() - t0
             self.copy_count += 1
+            sz_mb = local_file.stat().st_size / (1024.0 * 1024.0)
+            mb_s = sz_mb / max(copy_s, 1e-6)
+            free_gb = shutil.disk_usage(self.local_cache_dir).free / (1024.0 ** 3)
+            print(
+                f"[shard] copy {src.name} {sz_mb:.0f}MB in {copy_s:.1f}s ({mb_s:.1f} MB/s) | free={free_gb:.1f}GB",
+                flush=True,
+            )
             if self.on_copy_fn is not None:
                 self.on_copy_fn()
 
@@ -221,16 +246,11 @@ class ShardFrameReader:
 
     def _get_shard_array(self, shard_path: str | Path, pin: bool = False) -> np.ndarray:
         key = str(shard_path)
-        if key in self._pinned:
-            return self._pinned[key][1]
         if key in self._cached:
+            if pin:
+                self._pinned_files.add(self._cached[key][0])
             self._cached.move_to_end(key)
             return self._cached[key][1]
-
-        if pin:
-            local_file, arr = self._load_local_mmap(shard_path)
-            self._pinned[key] = (local_file, arr)
-            return arr
 
         while len(self._cached) >= self.max_cached_shards:
             _, (old_local, old_arr) = self._cached.popitem(last=False)
@@ -240,13 +260,13 @@ class ShardFrameReader:
             except Exception:
                 pass
             del old_arr
-            if old_local.exists():
+            if old_local not in self._pinned_files and old_local.exists():
                 try:
                     old_local.unlink()
                 except OSError:
                     pass
 
-        local_file, arr = self._load_local_mmap(shard_path)
+        local_file, arr = self._load_local_mmap(shard_path, pin=pin)
         self._cached[key] = (local_file, arr)
         return arr
 
