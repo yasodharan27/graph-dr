@@ -40,10 +40,30 @@ def _read_json(path: str | Path, default: Any = None) -> Any:
 
 def _write_json(path: str | Path, payload: Any) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
+    tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
-    os.replace(tmp, path)
+        f.flush()
+        os.fsync(f.fileno())
+
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError:
+            if attempt < 4:
+                time.sleep(0.05 * (2 ** attempt))
+
+    try:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    except OSError:
+        pass
+
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def _redact_secrets(text: str) -> str:
@@ -383,7 +403,10 @@ def acquire_lock(
 
 
 def refresh_lock(path: str | Path) -> None:
-    _write_lock(path)
+    try:
+        _write_lock(path)
+    except OSError as exc:
+        print(f"[lock] warn: heartbeat failed ({type(exc).__name__}: {exc})", flush=True)
 
 
 def release_lock(path: str | Path) -> None:

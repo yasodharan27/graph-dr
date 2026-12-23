@@ -325,3 +325,39 @@ def test_pinned_val_shards_and_a3_skips_images(tmp_path):
     torch.save(ckpt, last_pt)
     res_resumed = train_one_run(cfg, paths, "A3_gat_only", seed=123, train_df=train_df, val_df=val_df, use_stub=True, max_epochs=2, max_steps_per_epoch=1)
     assert res_resumed["ablation"] == "A3_gat_only"
+
+
+def test_write_json_and_refresh_lock_fuse_resilience(tmp_path, monkeypatch):
+    import os
+    from graph_dr.ops import colab_runner
+
+    target = tmp_path / "lock.json"
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    # 1. Transient FileNotFoundError twice -> succeeds on 3rd attempt
+    def _flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] <= 2 and str(dst) == str(target):
+            raise FileNotFoundError(2, "No such file or directory", src)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _flaky_replace)
+    colab_runner._write_json(target, {"ok": 1})
+    assert json.loads(target.read_text(encoding="utf-8"))["ok"] == 1
+    assert calls["n"] == 3
+
+    # 2. Persistent FileNotFoundError across all 5 renames -> cleans tmp and falls back to direct write
+    def _always_fail_replace(src, dst):
+        if str(dst) == str(target):
+            raise FileNotFoundError(2, "No such file or directory", src)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _always_fail_replace)
+    colab_runner._write_json(target, {"ok": 2})
+    assert json.loads(target.read_text(encoding="utf-8"))["ok"] == 2
+    assert list(tmp_path.glob("lock.json.tmp.*")) == []
+
+    # 3. refresh_lock treats OSError/FileNotFoundError as non-fatal
+    monkeypatch.setattr(colab_runner, "_write_lock", lambda p: (_ for _ in ()).throw(FileNotFoundError("FUSE lag")))
+    colab_runner.refresh_lock(target)  # must not raise
