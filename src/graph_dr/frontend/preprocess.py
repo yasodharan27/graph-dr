@@ -182,13 +182,19 @@ def extract_ddr_tar(tar_path: str | Path, dest_dir: str | Path = "/content/ddr_r
 class ShardFrameReader:
     """Bounded-disk reader for `crop-frames-v1` `.npy` shards (`float16`, `(N, 512, 512, 3)`, RGB `[0, 1]`)."""
 
-    def __init__(self, local_cache_dir: str | Path = "/content/tmp_shards", max_cached_shards: int = 2):
+    def __init__(
+        self,
+        local_cache_dir: str | Path = "/content/tmp_shards",
+        max_cached_shards: int = 2,
+        on_copy_fn: Callable[[], None] | None = None,
+    ):
         self.local_cache_dir = Path(local_cache_dir)
         self.local_cache_dir.mkdir(parents=True, exist_ok=True)
         self.max_cached_shards = max(1, int(max_cached_shards))
         self._cached: OrderedDict[str, tuple[Path, np.ndarray]] = OrderedDict()
         self._pinned: dict[str, tuple[Path, np.ndarray]] = {}
         self.copy_count: int = 0
+        self.on_copy_fn = on_copy_fn
 
     def reset_copy_count(self) -> int:
         c = self.copy_count
@@ -199,8 +205,12 @@ class ShardFrameReader:
         src = Path(shard_path)
         local_file = self.local_cache_dir / f"{src.parent.parent.name}_{src.name}"
         if not local_file.exists():
+            if self.on_copy_fn is not None:
+                self.on_copy_fn()
             retry_io(lambda: shutil.copy2(str(src), str(local_file)))
             self.copy_count += 1
+            if self.on_copy_fn is not None:
+                self.on_copy_fn()
 
         arr = np.load(local_file, mmap_mode="r")
         if arr.ndim != 4 or arr.shape[1:] != (512, 512, 3):

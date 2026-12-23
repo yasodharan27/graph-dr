@@ -305,3 +305,14 @@ def test_pinned_val_shards_and_a3_skips_images(tmp_path):
     assert st_res["done_count"] == 1
     ps = json.loads((tmp_path / "GraphDR" / "logs" / "PIPELINE_STATE.json").read_text(encoding="utf-8"))
     assert ps["stages"]["03_train_A1_to_A4"]["status"] == "running"
+
+    # Stale lock timeout == 15 min, on_copy_fn fires before/after copy, and train_one_run fires heartbeats
+    assert int(cfg["paths"]["ops"]["stale_lock_minutes"]) == 15
+    copy_hbs = {"n": 0}
+    r_hb = ShardFrameReader(tmp_path / "tmp_hb", max_cached_shards=1, on_copy_fn=lambda: copy_hbs.__setitem__("n", copy_hbs["n"] + 1))
+    r_hb.read_frame_rgb01(p_val, 0)
+    assert copy_hbs["n"] == 2  # before + after shard copy
+
+    train_hbs = {"n": 0}
+    train_one_run(cfg, paths, "A3_gat_only", seed=123, train_df=train_df, val_df=val_df, heartbeat_fn=lambda: train_hbs.__setitem__("n", train_hbs["n"] + 1), use_stub=True, max_epochs=1, max_steps_per_epoch=1)
+    assert train_hbs["n"] >= 4  # setup + before val + after val + end of epoch

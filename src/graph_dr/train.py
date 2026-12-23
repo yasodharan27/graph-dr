@@ -337,7 +337,7 @@ def train_one_run(
     local_g_dir = str(Path(paths.local_root) / "local_graphs")
     graph_lookup = load_graph_lookup(paths.graph_cache, local_graph_dir=local_g_dir) if ab_cfg["use_graph"] else {}
     img_size = int(exp["semantic_stream"].get("img_size", 224))
-    shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2) if use_images else None
+    shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2, on_copy_fn=heartbeat_fn) if use_images else None
     train_ds = GraphDRDataset(train_df, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader, use_images=use_images, pin_shards=False)
 
     aptos_val_df = val_df[val_df["dataset"].str.lower() == "aptos2019"].reset_index(drop=True)
@@ -409,6 +409,9 @@ def train_one_run(
     if not metrics_csv.exists():
         with open(metrics_csv, "w", newline="", encoding="utf-8") as fh:
             csv.writer(fh).writerow(["epoch", "train_loss", "aptos_val_qwk", "eyepacs_val_qwk", "mean_val_qwk", "epoch_sec", "data_wait_s", "fwd_bwd_s", "val_s", "shard_copies", "peak_vram_gb"])
+
+    if heartbeat_fn is not None:
+        heartbeat_fn()
 
     for epoch in range(start_epoch, total_epochs):
         ep_t0 = time.time()
@@ -497,12 +500,16 @@ def train_one_run(
                     torch.cuda.empty_cache()
             raise
 
+        if heartbeat_fn is not None:
+            heartbeat_fn()
         t_val = time.time()
         val_by_ds: dict[str, float] = {}
         for ds_name, v_loader in val_loaders.items():
             m = evaluate_loader(model, v_loader, device)
             val_by_ds[ds_name] = float(m["qwk"])
         val_s = time.time() - t_val
+        if heartbeat_fn is not None:
+            heartbeat_fn()
         shard_copies = shard_reader.reset_copy_count() if shard_reader is not None else 0
         mean_val_qwk = float(np.mean(list(val_by_ds.values()))) if val_by_ds else 0.0
         scheduler.step(mean_val_qwk)
@@ -571,6 +578,7 @@ def run_ablation_queue(
     jobs = [{"id": f"train_{ab}_s{s}", "ablation": ab, "seed": s} for ab in ablations for s in seeds]
     target_id = f"train_{target_ablation}_s{target_seed}" if target_ablation and target_seed else None
 
+    stale_min = float(cfg["paths"].get("ops", {}).get("stale_lock_minutes", 15))
     return run_job_queue(
         jobs=jobs,
         locks_dir=paths.locks,
@@ -578,4 +586,5 @@ def run_ablation_queue(
         worker_fn=lambda j, hb: train_one_run(cfg, paths, j["ablation"], int(j["seed"]), heartbeat_fn=hb),
         is_done_fn=lambda j: (Path(paths.checkpoints) / j["ablation"] / f"seed_{j['seed']}" / "DONE.json").exists(),
         target_job_id=target_id,
+        stale_minutes=stale_min,
     )
