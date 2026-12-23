@@ -381,7 +381,7 @@ def train_one_run(
     best_qwk = -1.0
     no_improve = 0
     if last_ckpt.exists():
-        state = torch.load(last_ckpt, map_location=device, weights_only=False)
+        state = torch.load(last_ckpt, map_location="cpu", weights_only=False)
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
@@ -389,9 +389,14 @@ def train_one_run(
             scaler.load_state_dict(state["scaler"])
         if "rng_state" in state:
             rng_s = state["rng_state"]
-            torch.set_rng_state(rng_s["torch"])
-            np.random.set_state(rng_s["numpy"])
-            random.setstate(rng_s["python"])
+            if "torch" in rng_s and rng_s["torch"] is not None:
+                torch.set_rng_state(rng_s["torch"].cpu().to(torch.uint8))
+            if use_amp and "cuda" in rng_s and rng_s["cuda"] is not None:
+                torch.cuda.set_rng_state_all([t.cpu().to(torch.uint8) for t in rng_s["cuda"]])
+            if "numpy" in rng_s:
+                np.random.set_state(rng_s["numpy"])
+            if "python" in rng_s:
+                random.setstate(rng_s["python"])
         start_epoch = int(state["epoch"]) + 1
         best_qwk = float(state.get("best_qwk", -1.0))
         no_improve = int(state.get("no_improve", 0))
@@ -529,7 +534,8 @@ def train_one_run(
                 "scheduler": scheduler.state_dict(),
                 "scaler": scaler.state_dict(),
                 "rng_state": {
-                    "torch": torch.get_rng_state(),
+                    "torch": torch.get_rng_state().cpu().to(torch.uint8),
+                    "cuda": [t.cpu().to(torch.uint8) for t in torch.cuda.get_rng_state_all()] if use_amp else None,
                     "numpy": np.random.get_state(),
                     "python": random.getstate(),
                 },

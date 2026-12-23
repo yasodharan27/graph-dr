@@ -245,6 +245,7 @@ def test_shard_grouped_sampler_graph_norm_and_state_merge(tmp_path):
 
 
 def test_pinned_val_shards_and_a3_skips_images(tmp_path):
+    import torch
     from graph_dr.train import train_one_run
 
     shards_dir = tmp_path / "shards"
@@ -316,3 +317,11 @@ def test_pinned_val_shards_and_a3_skips_images(tmp_path):
     train_hbs = {"n": 0}
     train_one_run(cfg, paths, "A3_gat_only", seed=123, train_df=train_df, val_df=val_df, heartbeat_fn=lambda: train_hbs.__setitem__("n", train_hbs["n"] + 1), use_stub=True, max_epochs=1, max_steps_per_epoch=1)
     assert train_hbs["n"] >= 4  # setup + before val + after val + end of epoch
+
+    # Resume from last.pt even if rng_state['torch'] was saved with non-uint8/non-ByteTensor dtype
+    last_pt = tmp_path / "GraphDR" / "checkpoints" / "A3_gat_only" / "seed_123" / "last.pt"
+    ckpt = torch.load(last_pt, map_location="cpu", weights_only=False)
+    ckpt["rng_state"]["torch"] = ckpt["rng_state"]["torch"].to(torch.int64)
+    torch.save(ckpt, last_pt)
+    res_resumed = train_one_run(cfg, paths, "A3_gat_only", seed=123, train_df=train_df, val_df=val_df, use_stub=True, max_epochs=2, max_steps_per_epoch=1)
+    assert res_resumed["ablation"] == "A3_gat_only"
