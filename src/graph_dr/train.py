@@ -11,8 +11,11 @@ Features:
 
 from __future__ import annotations
 
+import csv
 import os
 import random
+import shutil
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,7 +26,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset, Subset
 
 from graph_dr.eval.metrics import compute_dr_metrics
-from graph_dr.frontend.preprocess import ShardFrameReader
+from graph_dr.frontend.preprocess import ShardFrameReader, retry_io
 from graph_dr.fusion_head.corn_head import (
     PREREGISTERED_CLASS_WEIGHTS,
     corn_loss,
@@ -38,10 +41,11 @@ from graph_dr.ops.colab_runner import (
     load_runtime_overrides,
     record_oom_override,
     run_job_queue,
+    write_status_files,
 )
 from graph_dr.ops.manifests import (
     assert_no_quarantined,
-    build_joint_epoch_indices,
+    build_shard_grouped_epoch_indices,
     load_manifest,
 )
 from graph_dr.semantic_stream.phase_at import generate_phase_adversarial, phase_at_loss
@@ -56,17 +60,70 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def load_graph_lookup(graph_cache_dir: str | Path) -> dict[str, Any]:
-    """Load all cached `graphs_chunk_*.pt` files into an `{image_id: Data}` dict."""
+def load_graph_lookup(
+    graph_cache_dir: str | Path,
+    local_graph_dir: str | Path | None = "/content/local_graphs",
+) -> dict[str, Any]:
+    """Copy `graphs_chunk_*.pt` once to local disk (if writable) and load with `weights_only=False`."""
     cache_dir = Path(graph_cache_dir)
     lookup: dict[str, Any] = {}
     if not cache_dir.exists():
         return lookup
-    for pt_file in sorted(cache_dir.glob("graphs_chunk_*.pt")):
+
+    src_files = sorted(cache_dir.glob("graphs_chunk_*.pt"))
+    read_files = src_files
+    if local_graph_dir is not None and src_files:
+        try:
+            l_dir = Path(local_graph_dir)
+            l_dir.mkdir(parents=True, exist_ok=True)
+            copied = []
+            for src in src_files:
+                dst = l_dir / src.name
+                if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                    retry_io(lambda s=src, d=dst: shutil.copy2(str(s), str(d)))
+                copied.append(dst)
+            read_files = copied
+        except OSError:
+            read_files = src_files
+
+    for pt_file in read_files:
         chunk = torch.load(pt_file, map_location="cpu", weights_only=False)
         if isinstance(chunk, dict):
             lookup.update(chunk)
     return lookup
+
+
+def compute_train_graph_norm_stats(
+    graph_lookup: dict[str, Any],
+    train_image_ids: list[str],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute train-split-only node & edge standardization stats (with tortuosity/length clipping)."""
+    xs, eas = [], []
+    for iid in train_image_ids:
+        g = graph_lookup.get(iid)
+        if g is None:
+            continue
+        if g.x.numel() > 0:
+            xs.append(g.x.float())
+        if g.edge_attr is not None and g.edge_attr.numel() > 0:
+            ea = g.edge_attr.float().clone()
+            ea[:, 0:2] = ea[:, 0:2].clamp(max=1024.0)
+            ea[:, 2] = ea[:, 2].clamp(max=10.0)
+            eas.append(ea)
+
+    if xs:
+        x_all = torch.cat(xs, dim=0)
+        n_mean, n_std = x_all.mean(dim=0), x_all.std(dim=0).clamp(min=1e-6)
+    else:
+        n_mean, n_std = torch.zeros(6), torch.ones(6)
+
+    if eas:
+        e_all = torch.cat(eas, dim=0)
+        e_mean, e_std = e_all.mean(dim=0), e_all.std(dim=0).clamp(min=1e-6)
+    else:
+        e_mean, e_std = torch.zeros(5), torch.ones(5)
+
+    return n_mean, n_std, e_mean, e_std
 
 
 class GraphDRDataset(Dataset):
@@ -265,7 +322,13 @@ def train_one_run(
     assert_no_quarantined(train_df, context="train")
     assert_no_quarantined(val_df, context="val")
 
-    graph_lookup = load_graph_lookup(paths.graph_cache) if ab_cfg["use_graph"] else {}
+    if "quality_tier" in train_df.columns:
+        print(f"[train] Train quality_tier counts: {train_df['quality_tier'].value_counts(dropna=False).to_dict()}")
+    if "quality_tier" in val_df.columns:
+        print(f"[train] Val quality_tier counts: {val_df['quality_tier'].value_counts(dropna=False).to_dict()}")
+
+    local_g_dir = str(Path(paths.local_root) / "local_graphs")
+    graph_lookup = load_graph_lookup(paths.graph_cache, local_graph_dir=local_g_dir) if ab_cfg["use_graph"] else {}
     img_size = int(exp["semantic_stream"].get("img_size", 224))
     shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2)
     train_ds = GraphDRDataset(train_df, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader)
@@ -284,6 +347,9 @@ def train_one_run(
             val_loaders[name] = DataLoader(ds_sub, batch_size=bs, shuffle=False, num_workers=nw, collate_fn=collate_graph_dr_batch)
 
     model = build_model_from_config(cfg, ablation, use_stub=use_stub).to(device)
+    if model.graph_encoder is not None and graph_lookup:
+        nm, ns, em, es = compute_train_graph_norm_stats(graph_lookup, train_df["image_id"].astype(str).tolist())
+        model.graph_encoder.set_norm_stats(nm, ns, em, es)
     param_groups = []
     if model.semantic_encoder is not None:
         param_groups.append({"params": [p for p in model.semantic_encoder.parameters() if p.requires_grad], "lr": float(tr_cfg["lr_backbone_lora"])})
@@ -312,6 +378,13 @@ def train_one_run(
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
+        if "scaler" in state and use_amp:
+            scaler.load_state_dict(state["scaler"])
+        if "rng_state" in state:
+            rng_s = state["rng_state"]
+            torch.set_rng_state(rng_s["torch"])
+            np.random.set_state(rng_s["numpy"])
+            random.setstate(rng_s["python"])
         start_epoch = int(state["epoch"]) + 1
         best_qwk = float(state.get("best_qwk", -1.0))
         no_improve = int(state.get("no_improve", 0))
@@ -324,13 +397,22 @@ def train_one_run(
     ratio_e = int(exp["datasets"]["joint_sampling_ratio"]["eyepacs"])
     patience = int(tr_cfg["early_stopping_patience"])
 
+    metrics_csv = Path(paths.logs) / f"metrics_{ablation}_seed{seed}.csv"
+    metrics_csv.parent.mkdir(parents=True, exist_ok=True)
+    if not metrics_csv.exists():
+        with open(metrics_csv, "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerow(["epoch", "train_loss", "aptos_val_qwk", "eyepacs_val_qwk", "mean_val_qwk", "epoch_sec", "peak_vram_gb"])
+
     for epoch in range(start_epoch, total_epochs):
+        ep_t0 = time.time()
+        if use_amp:
+            torch.cuda.reset_peak_memory_stats(device)
         has_both = (
             (train_df["dataset"].str.lower() == "aptos2019").any()
             and (train_df["dataset"].str.lower() == "eyepacs").any()
         )
         if has_both:
-            ep_indices = build_joint_epoch_indices(train_df, seed=seed, epoch=epoch, ratio_aptos=ratio_a, ratio_eyepacs=ratio_e)
+            ep_indices = build_shard_grouped_epoch_indices(train_df, seed=seed, epoch=epoch, ratio_aptos=ratio_a, ratio_eyepacs=ratio_e)
             ep_ds: Dataset = Subset(train_ds, ep_indices.tolist())
         else:
             ep_ds = train_ds
@@ -341,59 +423,69 @@ def train_one_run(
         running_loss = 0.0
         steps_done = 0
 
-        for step, batch in enumerate(train_loader):
-            if max_steps_per_epoch is not None and step >= max_steps_per_epoch:
-                break
+        try:
+            for step, batch in enumerate(train_loader):
+                if max_steps_per_epoch is not None and step >= max_steps_per_epoch:
+                    break
 
-            imgs = batch["images"].to(device, non_blocking=True)
-            gx = batch["graph_x"].to(device, non_blocking=True)
-            gei = batch["graph_edge_index"].to(device, non_blocking=True)
-            gea = batch["graph_edge_attr"].to(device, non_blocking=True)
-            gb = batch["graph_batch"].to(device, non_blocking=True)
-            grades = batch["grades"].to(device, non_blocking=True)
+                imgs = batch["images"].to(device, non_blocking=True)
+                gx = batch["graph_x"].to(device, non_blocking=True)
+                gei = batch["graph_edge_index"].to(device, non_blocking=True)
+                gea = batch["graph_edge_attr"].to(device, non_blocking=True)
+                gb = batch["graph_batch"].to(device, non_blocking=True)
+                grades = batch["grades"].to(device, non_blocking=True)
 
-            if use_phase_at:
-                def _adv_loss_fn(x_adv: torch.Tensor) -> torch.Tensor:
-                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                        lg = model(images=x_adv, graph_x=gx, graph_edge_index=gei, graph_edge_attr=gea, graph_batch=gb)
-                    return corn_loss(lg, grades, class_weights=class_weights)
-
-                imgs_adv, _ = generate_phase_adversarial(
-                    imgs,
-                    _adv_loss_fn,
-                    epsilon=float(pat_cfg["epsilon"]),
-                    steps=int(pat_cfg["steps"]),
-                    step_size=float(pat_cfg["step_size"]),
-                )
-
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                logits_clean = model(images=imgs, graph_x=gx, graph_edge_index=gei, graph_edge_attr=gea, graph_batch=gb)
                 if use_phase_at:
-                    logits_adv = model(images=imgs_adv, graph_x=gx, graph_edge_index=gei, graph_edge_attr=gea, graph_batch=gb)
-                    loss = phase_at_loss(
-                        logits_clean,
-                        logits_adv,
-                        grades,
-                        lambda lg, y: corn_loss(lg, y, class_weights=class_weights),
-                        clean_weight=float(pat_cfg["clean_loss_weight"]),
+                    def _adv_loss_fn(x_adv: torch.Tensor) -> torch.Tensor:
+                        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                            lg = model(images=x_adv, graph_x=gx, graph_edge_index=gei, graph_edge_attr=gea, graph_batch=gb)
+                        return corn_loss(lg, grades, class_weights=class_weights)
+
+                    imgs_adv, _ = generate_phase_adversarial(
+                        imgs,
+                        _adv_loss_fn,
+                        epsilon=float(pat_cfg["epsilon"]),
+                        steps=int(pat_cfg["steps"]),
+                        step_size=float(pat_cfg["step_size"]),
                     )
-                else:
-                    loss = corn_loss(logits_clean, grades, class_weights=class_weights)
 
-            scaler.scale(loss / accum).backward()
-            running_loss += float(loss.item())
-            steps_done += 1
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                    logits_clean = model(images=imgs, graph_x=gx, graph_edge_index=gei, graph_edge_attr=gea, graph_batch=gb)
+                    if use_phase_at:
+                        logits_adv = model(images=imgs_adv, graph_x=gx, graph_edge_index=gei, graph_edge_attr=gea, graph_batch=gb)
+                        loss = phase_at_loss(
+                            logits_clean,
+                            logits_adv,
+                            grades,
+                            lambda lg, y: corn_loss(lg, y, class_weights=class_weights),
+                            clean_weight=float(pat_cfg["clean_loss_weight"]),
+                        )
+                    else:
+                        loss = corn_loss(logits_clean, grades, class_weights=class_weights)
 
-            if (step + 1) % accum == 0 or (step + 1) == len(train_loader):
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer.zero_grad(set_to_none=True)
+                scaler.scale(loss / accum).backward()
+                running_loss += float(loss.item())
+                steps_done += 1
 
-        val_qwks = []
+                if (step + 1) % accum == 0 or (step + 1) == len(train_loader):
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+
+                if heartbeat_fn is not None and (step + 1) % 50 == 0:
+                    heartbeat_fn()
+        except RuntimeError as exc:
+            if classify_error(exc) == "cuda_oom":
+                record_oom_override(paths.logs, bs, accum)
+                if use_amp:
+                    torch.cuda.empty_cache()
+            raise
+
+        val_by_ds: dict[str, float] = {}
         for ds_name, v_loader in val_loaders.items():
             m = evaluate_loader(model, v_loader, device)
-            val_qwks.append(m["qwk"])
-        mean_val_qwk = float(np.mean(val_qwks)) if val_qwks else 0.0
+            val_by_ds[ds_name] = float(m["qwk"])
+        mean_val_qwk = float(np.mean(list(val_by_ds.values()))) if val_by_ds else 0.0
         scheduler.step(mean_val_qwk)
 
         if mean_val_qwk > best_qwk:
@@ -409,13 +501,32 @@ def train_one_run(
                 "model": model.state_dict(),
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
+                "scaler": scaler.state_dict(),
+                "rng_state": {
+                    "torch": torch.get_rng_state(),
+                    "numpy": np.random.get_state(),
+                    "python": random.getstate(),
+                },
                 "best_qwk": best_qwk,
                 "no_improve": no_improve,
             },
             last_ckpt,
         )
         avg_loss = running_loss / max(1, steps_done)
-        print(f"[train] {ablation} seed={seed} epoch={epoch+1}/{total_epochs} loss={avg_loss:.4f} val_qwk={mean_val_qwk:.4f} best={best_qwk:.4f}")
+        ep_sec = time.time() - ep_t0
+        peak_vram = float(torch.cuda.max_memory_allocated(device) / (1024 ** 3)) if use_amp else 0.0
+        ap_qwk = val_by_ds.get("aptos2019", float("nan"))
+        ep_qwk = val_by_ds.get("eyepacs", float("nan"))
+        with open(metrics_csv, "a", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerow([epoch + 1, f"{avg_loss:.4f}", f"{ap_qwk:.4f}", f"{ep_qwk:.4f}", f"{mean_val_qwk:.4f}", f"{ep_sec:.1f}", f"{peak_vram:.2f}"])
+
+        print(f"[train] {ablation} seed={seed} epoch={epoch+1}/{total_epochs} loss={avg_loss:.4f} val_qwk={mean_val_qwk:.4f} best={best_qwk:.4f} ({ep_sec:.1f}s)", flush=True)
+        write_status_files(
+            paths.logs,
+            "03_train_A1_to_A4",
+            locks_dir=paths.locks,
+            extra_lines=[f"- Job `{ablation}` seed={seed} epoch={epoch+1}/{total_epochs} val_qwk={mean_val_qwk:.4f} best={best_qwk:.4f}"],
+        )
 
         if heartbeat_fn is not None:
             heartbeat_fn()

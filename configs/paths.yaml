@@ -39,6 +39,6 @@ paths:
   results_dir: "results"
 
 ops:
-  stale_lock_minutes: 15
+  stale_lock_minutes: 60
   confirm_wait_seconds: 3.0
   heartbeat_interval_seconds: 120

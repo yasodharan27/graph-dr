@@ -121,6 +121,10 @@ class VascularGATEncoder(nn.Module):
         conv_cls = GATv2Conv if HAS_PYG else _FallbackGATv2Conv
 
         self.input_proj = nn.Linear(in_dim, hidden_dim)
+        self.register_buffer("node_mean", torch.zeros(in_dim, dtype=torch.float32))
+        self.register_buffer("node_std", torch.ones(in_dim, dtype=torch.float32))
+        self.register_buffer("edge_mean", torch.zeros(edge_dim, dtype=torch.float32))
+        self.register_buffer("edge_std", torch.ones(edge_dim, dtype=torch.float32))
         self.convs = nn.ModuleList([
             conv_cls(hidden_dim, head_dim, heads=heads, edge_dim=edge_dim, concat=True, dropout=dropout)
             for _ in range(3)
@@ -136,6 +140,34 @@ class VascularGATEncoder(nn.Module):
             nn.GELU(),
         )
 
+    def set_norm_stats(
+        self,
+        node_mean: torch.Tensor,
+        node_std: torch.Tensor,
+        edge_mean: torch.Tensor,
+        edge_std: torch.Tensor,
+    ) -> None:
+        """Set train-split-only standardization statistics."""
+        self.node_mean.copy_(node_mean.to(self.node_mean.device, dtype=torch.float32))
+        self.node_std.copy_(node_std.clamp(min=1e-6).to(self.node_std.device, dtype=torch.float32))
+        self.edge_mean.copy_(edge_mean.to(self.edge_mean.device, dtype=torch.float32))
+        self.edge_std.copy_(edge_std.clamp(min=1e-6).to(self.edge_std.device, dtype=torch.float32))
+
+    def _normalize_inputs(
+        self,
+        x: torch.Tensor,
+        edge_attr: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        x_norm = (x - self.node_mean.to(dtype=x.dtype)) / self.node_std.to(dtype=x.dtype)
+        if edge_attr is None or edge_attr.numel() == 0:
+            return x_norm, edge_attr
+        # Clip extreme tortuosity (col 2) and lengths (cols 0, 1) before standardizing
+        ea = edge_attr.clone()
+        ea[:, 0:2] = ea[:, 0:2].clamp(max=1024.0)
+        ea[:, 2] = ea[:, 2].clamp(max=10.0)
+        ea_norm = (ea - self.edge_mean.to(dtype=ea.dtype)) / self.edge_std.to(dtype=ea.dtype)
+        return x_norm, ea_norm
+
     def forward(
         self,
         x: torch.Tensor,
@@ -147,9 +179,10 @@ class VascularGATEncoder(nn.Module):
         if batch is None:
             batch = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
 
-        h = self.input_proj(x)
+        x_n, ea_n = self._normalize_inputs(x, edge_attr)
+        h = self.input_proj(x_n)
         for conv, norm in zip(self.convs, self.norms):
-            delta = conv(h, edge_index, edge_attr=edge_attr)
+            delta = conv(h, edge_index, edge_attr=ea_n)
             h = norm(h + self.drop(self.act(delta)))
 
         p_mean = _segment_pool(h, batch, "mean")

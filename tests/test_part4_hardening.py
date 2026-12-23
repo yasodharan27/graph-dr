@@ -197,3 +197,48 @@ def test_colab_runner_self_healing_and_status_files(tmp_path):
     assert (tmp_path / "GraphDR" / "logs" / "STATUS.md").exists()
     assert (tmp_path / "GraphDR" / "logs" / "PIPELINE_STATE.json").exists()
     assert "boom_test_error" in (tmp_path / "GraphDR" / "logs" / "latest_error.log").read_text(encoding="utf-8")
+
+
+def test_shard_grouped_sampler_graph_norm_and_state_merge(tmp_path):
+    import torch
+    from graph_dr.graph_stream.gat_encoder import VascularGATEncoder
+    from graph_dr.graph_stream.vessel_to_graph import make_graph_data
+    from graph_dr.ops.colab_runner import _git_short_hash
+    from graph_dr.ops.manifests import build_shard_grouped_epoch_indices
+    from graph_dr.train import compute_train_graph_norm_stats, load_graph_lookup
+
+    # 1. Shard-grouped 1:2 sampler keeps shards contiguous
+    df = pd.DataFrame({
+        "image_id": ["a1", "a2", "e1", "e2", "e3", "e4", "e5", "e6"],
+        "dataset": ["aptos2019", "aptos2019", "eyepacs", "eyepacs", "eyepacs", "eyepacs", "eyepacs", "eyepacs"],
+        "shard_path": ["ap0.npy", "ap0.npy", "ep0.npy", "ep0.npy", "ep1.npy", "ep1.npy", "ep2.npy", "ep2.npy"],
+    })
+    idx = build_shard_grouped_epoch_indices(df, seed=42, epoch=0, ratio_aptos=1, ratio_eyepacs=2)
+    assert len(idx) == 6
+    sampled_ds = df.iloc[idx]["dataset"].value_counts().to_dict()
+    assert sampled_ds == {"aptos2019": 2, "eyepacs": 4}
+
+    # 2. Train-only graph normalization + clipping
+    g_tr = make_graph_data(
+        x=torch.tensor([[0.1, 0.2, 3.0, 4.0, 0.8, 1.0], [0.5, 0.6, 1.0, 2.0, 0.9, 0.0]]),
+        edge_index=torch.tensor([[0, 1], [1, 0]], dtype=torch.long),
+        edge_attr=torch.tensor([[10.0, 500.0, 50.0, 3.0, 0.8], [10.0, 500.0, 50.0, 3.0, 0.8]]),
+    )
+    g_dir = tmp_path / "graphs"
+    g_dir.mkdir()
+    torch.save({"a1": g_tr}, g_dir / "graphs_chunk_0000.pt")
+    lookup = load_graph_lookup(g_dir, local_graph_dir=tmp_path / "local_graphs")
+    assert "a1" in lookup and (tmp_path / "local_graphs" / "graphs_chunk_0000.pt").exists()
+
+    nm, ns, em, es = compute_train_graph_norm_stats(lookup, ["a1"])
+    assert float(em[2]) <= 10.0  # tortuosity clipped at 10.0
+    gat = VascularGATEncoder()
+    gat.set_norm_stats(nm, ns, em, es)
+    out, _ = gat(g_tr.x, g_tr.edge_index, g_tr.edge_attr)
+    assert torch.isfinite(out).all()
+
+    # 3. Git hash & PIPELINE_STATE.json merge
+    assert _git_short_hash() != "unknown"
+    st_p = tmp_path / "PIPELINE_STATE.json"
+    st = update_pipeline_state(st_p, "03_train_A1_to_A4", "running")
+    assert "00_iqa" in st["stages"] and st["stages"]["00_iqa"]["status"] == "passed"

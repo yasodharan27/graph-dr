@@ -92,8 +92,9 @@ def record_oom_override(logs_dir: str | Path, batch_size: int, grad_accum_steps:
 
 
 def _git_short_hash() -> str:
+    repo_root = str(Path(__file__).resolve().parents[3])
     try:
-        r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=3)
+        r = subprocess.run(["git", "-C", repo_root, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=3)
         if r.returncode == 0:
             return r.stdout.strip()
     except Exception:
@@ -109,9 +110,15 @@ def update_pipeline_state(
     error_summary: str | None = None,
     key_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Update stage status inside `PIPELINE_STATE.json`."""
-    state = _read_json(state_path, {"stages": {}}) or {"stages": {}}
-    stages = state.setdefault("stages", {})
+    """Merge stage status into `PIPELINE_STATE.json` without overwriting earlier stages."""
+    repo_state_path = Path(__file__).resolve().parents[3] / "PIPELINE_STATE.json"
+    seed_state = _read_json(repo_state_path, {"stages": {}}) or {"stages": {}}
+    existing = _read_json(state_path, {}) or {}
+    merged_stages = dict(seed_state.get("stages", {}))
+    merged_stages.update(existing.get("stages", {}))
+    state = {"current_stage": existing.get("current_stage", stage), "stages": merged_stages}
+
+    stages = state["stages"]
     prev = stages.get(stage, {"attempts": 0})
     attempts = int(prev.get("attempts", 0)) + (1 if status == "running" else 0)
     stages[stage] = {

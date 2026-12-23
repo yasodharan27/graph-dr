@@ -135,6 +135,70 @@ def build_joint_epoch_indices(
     return combined
 
 
+def build_shard_grouped_epoch_indices(
+    df: pd.DataFrame,
+    seed: int,
+    epoch: int,
+    ratio_aptos: int = 1,
+    ratio_eyepacs: int = 2,
+) -> np.ndarray:
+    """Shard-grouped 1:2 APTOS:EyePACS epoch sampler to prevent Drive FUSE shard thrashing.
+
+    Groups rows by `shard_path`, shuffles shard order deterministically per `(seed, epoch)`,
+    and shuffles images *within* each shard so every active `.npy` shard is read at most once.
+    """
+    assert_no_quarantined(df, context="shard_grouped_epoch_sampling")
+    ds_lower = df["dataset"].astype(str).str.strip().str.lower()
+    aptos_mask = ds_lower == "aptos2019"
+    eyepacs_mask = ds_lower == "eyepacs"
+
+    if not aptos_mask.any():
+        raise ValueError("No aptos2019 rows found in training manifest.")
+    if not eyepacs_mask.any():
+        raise ValueError("No eyepacs rows found in training manifest.")
+
+    rng = np.random.default_rng(seed * 10000 + epoch)
+    if "shard_path" in df.columns:
+        shard_col = df["shard_path"].fillna("no_shard").astype(str)
+    else:
+        shard_col = pd.Series(["no_shard"] * len(df), index=df.index)
+
+    def _grouped_indices(mask: pd.Series, target_count: int | None = None) -> list[np.ndarray]:
+        sub_idx = np.flatnonzero(mask.to_numpy())
+        by_shard: dict[str, list[int]] = {}
+        for idx in sub_idx:
+            by_shard.setdefault(str(shard_col.iloc[idx]), []).append(int(idx))
+        shard_keys = sorted(by_shard.keys())
+        rng.shuffle(shard_keys)
+
+        blocks: list[np.ndarray] = []
+        collected = 0
+        for sk in shard_keys:
+            arr = np.array(by_shard[sk], dtype=np.int64)
+            rng.shuffle(arr)
+            if target_count is not None and collected + len(arr) > target_count:
+                need = target_count - collected
+                if need > 0:
+                    blocks.append(arr[:need])
+                    collected += need
+                break
+            blocks.append(arr)
+            collected += len(arr)
+        return blocks
+
+    n_aptos = int(aptos_mask.sum())
+    target_ep = int(round(n_aptos * (ratio_eyepacs / max(1, ratio_aptos))))
+
+    aptos_blocks: list[np.ndarray] = []
+    for _ in range(ratio_aptos):
+        aptos_blocks.extend(_grouped_indices(aptos_mask, target_count=None))
+    ep_blocks = _grouped_indices(eyepacs_mask, target_count=target_ep)
+
+    all_blocks = aptos_blocks + ep_blocks
+    rng.shuffle(all_blocks)
+    return np.concatenate(all_blocks) if all_blocks else np.empty(0, dtype=np.int64)
+
+
 def _normalize_df(rows: list[dict]) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame(columns=MANIFEST_COLUMNS)
