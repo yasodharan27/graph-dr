@@ -20,7 +20,13 @@ from graph_dr.frontend.preprocess import ShardFrameReader
 from graph_dr.fusion_head.corn_head import decode_corn_logits
 from graph_dr.ops.colab_runner import GraphDRPaths, get_paths, load_configs
 from graph_dr.ops.manifests import QuarantineViolationError, assert_no_quarantined, load_manifest
-from graph_dr.train import GraphDRDataset, build_model_from_config, collate_graph_dr_batch, load_graph_lookup
+from graph_dr.train import (
+    GraphDRDataset,
+    build_model_from_config,
+    collate_graph_dr_batch,
+    compute_train_graph_norm_stats,
+    load_graph_lookup,
+)
 
 
 @torch.no_grad()
@@ -42,8 +48,21 @@ def infer_and_save_npz(
 
     exp = cfg["experiments"]
     ab_cfg = exp["ablations"][ablation]
+    local_g_dir = str(Path(paths.local_root) / "local_graphs")
+    graph_lookup = load_graph_lookup(paths.graph_cache, local_graph_dir=local_g_dir) if ab_cfg["use_graph"] else {}
+
     model = build_model_from_config(cfg, ablation, use_stub=use_stub).to(device)
-    state = torch.load(ckpt_path, map_location=device, weights_only=False)
+    if model.graph_encoder is not None and graph_lookup:
+        train_df = load_manifest(
+            paths.master_manifest_path,
+            datasets=exp["datasets"]["train_sources"],
+            splits=["train"],
+            caller_context="eval_graph_norm",
+        )
+        nm, ns, em, es = compute_train_graph_norm_stats(graph_lookup, train_df["image_id"].astype(str).tolist())
+        model.graph_encoder.set_norm_stats(nm, ns, em, es)
+
+    state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     model.load_state_dict(state["model"])
     model.eval()
 
@@ -66,17 +85,17 @@ def infer_and_save_npz(
     if allow_messidor2_final_once and "adjudicated_gradable" in df.columns:
         df = df[df["adjudicated_gradable"] != 0].reset_index(drop=True)
 
-    graph_lookup = load_graph_lookup(paths.graph_cache) if ab_cfg["use_graph"] else {}
     img_size = int(exp["semantic_stream"].get("img_size", 224))
-    shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2)
-    ds = GraphDRDataset(df, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader)
+    use_images = bool(ab_cfg["use_semantic"])
+    shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2) if use_images else None
+    ds = GraphDRDataset(df, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader, use_images=use_images, pin_shards=True)
     loader = DataLoader(ds, batch_size=int(exp["training"]["batch_size"]), shuffle=False, collate_fn=collate_graph_dr_batch)
 
     logits_list = []
     for batch in loader:
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
             lg = model(
-                images=batch["images"].to(device, non_blocking=True),
+                images=batch["images"].to(device, non_blocking=True) if batch["images"] is not None else None,
                 graph_x=batch["graph_x"].to(device, non_blocking=True),
                 graph_edge_index=batch["graph_edge_index"].to(device, non_blocking=True),
                 graph_edge_attr=batch["graph_edge_attr"].to(device, non_blocking=True),

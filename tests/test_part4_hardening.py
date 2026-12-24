@@ -437,3 +437,93 @@ def test_shard_reuse_aptos_pin_fallback_and_legacy_stage_status(tmp_path, monkey
     assert ps["stages"]["03_train_A1_to_A4"]["status"] == "running"
     assert ps["stages"]["03_train_A1_to_A4"]["key_metrics"]["done_count"] == 1
     assert ps["stages"]["03_train_A1_to_A4"]["key_metrics"]["total_jobs"] == 12
+
+
+def test_seed_major_queue_first_seed_gate_and_eval_graph_norm(tmp_path, capsys):
+    from pathlib import Path
+    import torch
+    from graph_dr.eval_runner import infer_and_save_npz
+    from graph_dr.graph_stream.vessel_to_graph import make_graph_data
+    from graph_dr.ops.colab_runner import run_stage_with_logging
+    from graph_dr.ops.manifests import save_manifest
+    from graph_dr.train import build_ablation_jobs, build_model_from_config, run_ablation_stage
+
+    cfg = load_configs()
+    cfg["paths"]["paths"]["drive_root"] = str(tmp_path / "GraphDR")
+    cfg["paths"]["paths"]["local_root"] = str(tmp_path / "work")
+    cfg["paths"]["paths"]["local_tmp_shards"] = str(tmp_path / "tmp_shards")
+    cfg["paths"]["paths"]["local_ddr_raw"] = str(tmp_path / "ddr_raw")
+    paths = get_paths(cfg).ensure()
+
+    # 1. Seed-major ordering: all 4 ablations for seed 42, then 123, then 2026
+    jobs_all = build_ablation_jobs(cfg, seed_stage="all")
+    assert [j["id"] for j in jobs_all[:5]] == [
+        "train_A1_retfound_lora_s42",
+        "train_A2_retfound_phaseat_s42",
+        "train_A3_gat_only_s42",
+        "train_A4_full_dual_stream_s42",
+        "train_A1_retfound_lora_s123",
+    ]
+    assert len(jobs_all) == 12
+
+    jobs_s42 = build_ablation_jobs(cfg, seed_stage="first_seed")
+    assert [j["seed"] for j in jobs_s42] == [42, 42, 42, 42]
+
+    # 2. first_seed gate keeps status="running" even when all 4 seed-42 DONE.json exist
+    for ab in cfg["experiments"]["ablations"]:
+        d = tmp_path / "GraphDR" / "checkpoints" / ab / "seed_42"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "DONE.json").write_text('{"done": true}', encoding="utf-8")
+
+    run_stage_with_logging(
+        "03_train_A1_to_A4",
+        lambda: run_ablation_stage(cfg, paths, run_action="status", seed_stage="first_seed"),
+        paths,
+    )
+    assert "Inspect seed-42 diagnostics before setting SEED_STAGE = 'all'" in capsys.readouterr().out
+    ps = json.loads((tmp_path / "GraphDR" / "logs" / "PIPELINE_STATE.json").read_text(encoding="utf-8"))
+    assert ps["stages"]["03_train_A1_to_A4"]["status"] == "running"
+    assert ps["stages"]["03_train_A1_to_A4"]["key_metrics"]["done_count"] == 4
+
+    # Only marks "passed" when all 12/12 DONE.json exist
+    for ab in cfg["experiments"]["ablations"]:
+        for s in (123, 2026):
+            d = tmp_path / "GraphDR" / "checkpoints" / ab / f"seed_{s}"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "DONE.json").write_text('{"done": true}', encoding="utf-8")
+    run_stage_with_logging(
+        "03_train_A1_to_A4",
+        lambda: run_ablation_stage(cfg, paths, run_action="status", seed_stage="all"),
+        paths,
+    )
+    ps2 = json.loads((tmp_path / "GraphDR" / "logs" / "PIPELINE_STATE.json").read_text(encoding="utf-8"))
+    assert ps2["stages"]["03_train_A1_to_A4"]["status"] == "passed"
+
+    # 3. eval_runner.infer_and_save_npz restores train-split graph_encoder norm stats
+    m_df = pd.DataFrame({
+        "image_id": ["tr_1", "va_1"],
+        "dataset": ["aptos2019", "aptos2019"],
+        "split": ["train", "val"],
+        "source_kind": ["raw_file", "raw_file"],
+        "raw_path": [None, None],
+        "shard_path": [None, None],
+        "shard_index": [-1, -1],
+        "is_preprocessed": [False, False],
+        "grade": [0, 2],
+        "quality_tier": ["Good", "Good"],
+    })
+    save_manifest(m_df, paths.master_manifest_path)
+
+    g_tr = make_graph_data(
+        x=torch.tensor([[10.0, 20.0, 3.0, 4.0, 0.8, 1.0], [12.0, 22.0, 1.0, 2.0, 0.9, 0.0]]),
+        edge_index=torch.tensor([[0, 1], [1, 0]], dtype=torch.long),
+        edge_attr=torch.tensor([[5.0, 10.0, 2.0, 3.0, 0.8], [5.0, 10.0, 2.0, 3.0, 0.8]]),
+    )
+    torch.save({"tr_1": g_tr, "va_1": g_tr}, Path(paths.graph_cache) / "graphs_chunk_0000.pt")
+
+    a3_model = build_model_from_config(cfg, "A3_gat_only", use_stub=True)
+    ckpt_p = tmp_path / "GraphDR" / "checkpoints" / "A3_gat_only" / "seed_42" / "best.pt"
+    torch.save({"epoch": 0, "model": a3_model.state_dict(), "best_qwk": 0.5}, ckpt_p)
+
+    out_npz = infer_and_save_npz(cfg, paths, "A3_gat_only", 42, use_stub=True)
+    assert out_npz.exists()

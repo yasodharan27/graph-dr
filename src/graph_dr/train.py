@@ -593,17 +593,30 @@ def train_one_run(
     return {"ablation": ablation, "seed": seed, "best_qwk": best_qwk, "best_ckpt": str(best_ckpt)}
 
 
+def build_ablation_jobs(
+    cfg: dict[str, Any],
+    seed_stage: str = "all",
+) -> list[dict[str, Any]]:
+    """Order jobs seed-major (`[42 for A1..A4], [123 for A1..A4], [2026 for A1..A4]`)."""
+    if seed_stage not in ("first_seed", "all"):
+        raise ValueError(f"Unknown seed_stage={seed_stage!r}; expected 'first_seed' | 'all'.")
+    ablations = list(cfg["experiments"]["ablations"].keys())
+    all_seeds = [int(s) for s in cfg["experiments"]["seeds"]]
+    seeds = [all_seeds[0]] if seed_stage == "first_seed" else all_seeds
+    return [{"id": f"train_{ab}_s{s}", "ablation": ab, "seed": s} for s in seeds for ab in ablations]
+
+
 def run_ablation_queue(
     cfg: dict[str, Any],
     paths: GraphDRPaths,
     run_action: str = "status",
     target_ablation: str | None = None,
     target_seed: int | None = None,
+    seed_stage: str = "all",
 ) -> list[dict[str, Any]]:
-    """Run or inspect all `(ablation, seed)` training jobs via `colab_runner.run_job_queue`."""
-    ablations = list(cfg["experiments"]["ablations"].keys())
-    seeds = list(cfg["experiments"]["seeds"])
-    jobs = [{"id": f"train_{ab}_s{s}", "ablation": ab, "seed": s} for ab in ablations for s in seeds]
+    """Run or inspect seed-major `(ablation, seed)` training jobs via `colab_runner.run_job_queue`."""
+    effective_stage = "all" if run_action == "continue_run" else seed_stage
+    jobs = build_ablation_jobs(cfg, seed_stage=effective_stage)
     target_id = f"train_{target_ablation}_s{target_seed}" if target_ablation and target_seed else None
 
     stale_min = float(cfg["paths"].get("ops", {}).get("stale_lock_minutes", 15))
@@ -624,14 +637,38 @@ def run_ablation_stage(
     run_action: str = "status",
     target_ablation: str | None = None,
     target_seed: int | None = None,
+    seed_stage: str = "first_seed",
 ) -> dict[str, Any]:
-    """Run ablation queue and report partial vs full (12/12) stage status."""
-    run_ablation_queue(cfg, paths, run_action=run_action, target_ablation=target_ablation, target_seed=target_seed)
-    all_jobs = [f"{ab}/seed_{s}" for ab in cfg["experiments"]["ablations"] for s in cfg["experiments"]["seeds"]]
-    done_jobs = [j for j in all_jobs if (Path(paths.checkpoints) / j / "DONE.json").exists()]
+    """Run ablation queue with `seed_stage` gate and keep status 'running' until all 12/12 finish."""
+    run_ablation_queue(
+        cfg,
+        paths,
+        run_action=run_action,
+        target_ablation=target_ablation,
+        target_seed=target_seed,
+        seed_stage=seed_stage,
+    )
+    all_jobs = build_ablation_jobs(cfg, seed_stage="all")
+    done_jobs = [
+        f"{j['ablation']}/seed_{j['seed']}"
+        for j in all_jobs
+        if (Path(paths.checkpoints) / j["ablation"] / f"seed_{j['seed']}" / "DONE.json").exists()
+    ]
+    if seed_stage == "first_seed":
+        first_seed = int(cfg["experiments"]["seeds"][0])
+        seed_done = [j for j in done_jobs if j.endswith(f"seed_{first_seed}")]
+        n_ab = len(cfg["experiments"]["ablations"])
+        if len(seed_done) == n_ab and len(done_jobs) < len(all_jobs):
+            print(
+                f"[gate] All seed-{first_seed} jobs complete ({len(done_jobs)}/{len(all_jobs)} total). "
+                "Inspect seed-42 diagnostics before setting SEED_STAGE = 'all' for seeds 123 & 2026.",
+                flush=True,
+            )
+
     return {
         "_stage_status": "passed" if len(done_jobs) == len(all_jobs) else "running",
         "done_count": len(done_jobs),
         "total_jobs": len(all_jobs),
         "completed_jobs": done_jobs,
+        "seed_stage": seed_stage,
     }

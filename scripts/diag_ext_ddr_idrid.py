@@ -4,12 +4,15 @@ Strictly read-only:
   - Loads `best.pt` for A1_retfound_lora, A2_retfound_phaseat, A4_full_dual_stream (seed 42)
   - Restores train-split graph normalization stats before inference
   - Evaluates ONLY DDR (primary 3,540 & broader 3,725) and IDRiD (103)
+  - Saves timestamped MD + JSON summaries under `GraphDR/results/diagnostics/`
   - NEVER touches Messidor-2, configs, checkpoints, or training files
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import time
 from pathlib import Path
 
 import cv2
@@ -76,7 +79,7 @@ class _ExternalEvalDataset(Dataset):
             prep_p = self.prep_dir / f"{iid}.png"
             if prep_p.exists():
                 bgr = retry_io(lambda: cv2.imread(str(prep_p)))
-            elif pd_notna(row.get("raw_path")):
+            elif row.get("raw_path") is not None and not (isinstance(row.get("raw_path"), float) and np.isnan(row.get("raw_path"))):
                 raw_bgr = retry_io(lambda: cv2.imread(str(row["raw_path"])))
                 if raw_bgr is not None:
                     bgr = preprocess_array(raw_bgr, is_preprocessed=False)
@@ -92,11 +95,7 @@ class _ExternalEvalDataset(Dataset):
         return img_t, g, grade, iid
 
 
-def pd_notna(val) -> bool:
-    return val is not None and not (isinstance(val, float) and np.isnan(val))
-
-
-def _print_metrics(tag: str, logits: np.ndarray, y_true: np.ndarray) -> None:
+def _collect_metrics(tag: str, logits: np.ndarray, y_true: np.ndarray) -> dict:
     probs, preds = decode_corn_logits(logits)
     cond_p = 1.0 / (1.0 + np.exp(-np.clip(logits, -40.0, 40.0)))
     cum_p = np.cumprod(cond_p, axis=1)
@@ -104,17 +103,37 @@ def _print_metrics(tag: str, logits: np.ndarray, y_true: np.ndarray) -> None:
     qwk = float(cohen_kappa_score(y_true, preds, weights="quadratic", labels=[0, 1, 2, 3, 4]))
     mae = float(np.abs(preds - y_true).mean())
     ece = compute_ece(probs, y_true)
-    aurocs = [float(roc_auc_score((y_true >= k + 1).astype(int), cum_p[:, k])) for k in range(4)]
+    aurocs = [round(float(roc_auc_score((y_true >= k + 1).astype(int), cum_p[:, k])), 4) for k in range(4)]
+    mean_auroc = float(np.mean(aurocs))
+    cm = confusion_matrix(y_true, preds, labels=[0, 1, 2, 3, 4])
 
-    print(f"[{tag}] n={len(y_true)} | QWK={qwk:.4f} | MAE={mae:.4f} | ECE={ece:.4f} | MeanAUROC={np.mean(aurocs):.4f}")
-    print("  Cut AUROCs (>=1..>=4):", [round(a, 4) for a in aurocs])
-    print("  Mean P(>=k):", [round(float(cum_p[:, k].mean()), 4) for k in range(4)], "| True prev:", [round(float((y_true >= k + 1).mean()), 4) for k in range(4)])
-    print("  Pred counts:", np.bincount(preds, minlength=5).tolist(), "| True counts:", np.bincount(y_true, minlength=5).tolist())
-    print("  Confusion (rows=true 0..4, cols=pred 0..4):\n", confusion_matrix(y_true, preds, labels=[0, 1, 2, 3, 4]))
+    entry = {
+        "n": int(len(y_true)),
+        "qwk": round(qwk, 4),
+        "mae": round(mae, 4),
+        "ece": round(ece, 4),
+        "mean_auroc": round(mean_auroc, 4),
+        "cut_aurocs": aurocs,
+        "mean_p_ge": [round(float(cum_p[:, k].mean()), 4) for k in range(4)],
+        "true_prev_ge": [round(float((y_true >= k + 1).mean()), 4) for k in range(4)],
+        "pred_counts": np.bincount(preds, minlength=5).tolist(),
+        "true_counts": np.bincount(y_true, minlength=5).tolist(),
+        "confusion_matrix": cm.tolist(),
+    }
+
+    print(f"[{tag}] n={len(y_true)} | QWK={qwk:.4f} | MAE={mae:.4f} | ECE={ece:.4f} | MeanAUROC={mean_auroc:.4f}")
+    print("  Cut AUROCs (>=1..>=4):", aurocs)
+    print("  Mean P(>=k):", entry["mean_p_ge"], "| True prev:", entry["true_prev_ge"])
+    print("  Pred counts:", entry["pred_counts"], "| True counts:", entry["true_counts"])
+    print("  Confusion (rows=true 0..4, cols=pred 0..4):\n", cm)
+    return entry
 
 
 @torch.no_grad()
-def run_ext_diagnostics(ablations: tuple[str, ...] = ("A1_retfound_lora", "A2_retfound_phaseat", "A4_full_dual_stream"), seed: int = 42) -> None:
+def run_ext_diagnostics(
+    ablations: tuple[str, ...] = ("A1_retfound_lora", "A2_retfound_phaseat", "A4_full_dual_stream"),
+    seed: int = 42,
+) -> dict:
     cfg = load_configs()
     paths = get_paths(cfg)
     exp = cfg["experiments"]
@@ -142,6 +161,9 @@ def run_ext_diagnostics(ablations: tuple[str, ...] = ("A1_retfound_lora", "A2_re
         ds = _ExternalEvalDataset(sub, paths.preprocessed_cache, graph_lookup, local_ddr_dir, img_size=img_size)
         datasets[ds_name] = (sub, DataLoader(ds, batch_size=bs, shuffle=False, num_workers=0, collate_fn=collate_graph_dr_batch))
 
+    report: dict = {"seed": seed, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "models": {}}
+    md_lines = [f"# External Diagnostics: DDR & IDRiD (seed={seed})", f"Generated: {report['timestamp']}", ""]
+
     for ablation in ablations:
         ckpt_p = Path(paths.checkpoints) / ablation / f"seed_{seed}" / "best.pt"
         if not ckpt_p.exists():
@@ -156,7 +178,10 @@ def run_ext_diagnostics(ablations: tuple[str, ...] = ("A1_retfound_lora", "A2_re
         ckpt = torch.load(ckpt_p, map_location="cpu", weights_only=False)
         model.load_state_dict(ckpt["model"])
         model.eval()
-        print(f"\n==================== {ablation} (seed={seed}, best_ep={ckpt.get('epoch', '?')}) ====================")
+        best_ep = ckpt.get("epoch", "?")
+        print(f"\n==================== {ablation} (seed={seed}, best_ep={best_ep}) ====================")
+        md_lines.append(f"## {ablation} (best_ep={best_ep})")
+        report["models"][ablation] = {"best_epoch": best_ep, "datasets": {}}
 
         for ds_name, (sub_df, loader) in datasets.items():
             all_logits, all_grades = [], []
@@ -176,10 +201,25 @@ def run_ext_diagnostics(ablations: tuple[str, ...] = ("A1_retfound_lora", "A2_re
             y_true = np.concatenate(all_grades, axis=0)
             if ds_name == "ddr" and "ddr_is_primary" in sub_df.columns:
                 prim_mask = sub_df["ddr_is_primary"].astype(bool).to_numpy()
-                _print_metrics("ddr_primary", logits[prim_mask], y_true[prim_mask])
-                _print_metrics("ddr_broader", logits, y_true)
+                for tag, mask in (("ddr_primary", prim_mask), ("ddr_broader", np.ones_like(prim_mask))):
+                    e = _collect_metrics(tag, logits[mask], y_true[mask])
+                    report["models"][ablation]["datasets"][tag] = e
+                    md_lines.append(f"- **{tag}** (`n={e['n']}`): QWK=`{e['qwk']:.4f}`, MAE=`{e['mae']:.4f}`, ECE=`{e['ece']:.4f}`, MeanAUROC=`{e['mean_auroc']:.4f}`, Cuts=`{e['cut_aurocs']}`")
             else:
-                _print_metrics(ds_name, logits, y_true)
+                e = _collect_metrics(ds_name, logits, y_true)
+                report["models"][ablation]["datasets"][ds_name] = e
+                md_lines.append(f"- **{ds_name}** (`n={e['n']}`): QWK=`{e['qwk']:.4f}`, MAE=`{e['mae']:.4f}`, ECE=`{e['ece']:.4f}`, MeanAUROC=`{e['mean_auroc']:.4f}`, Cuts=`{e['cut_aurocs']}`")
+        md_lines.append("")
+
+    diag_dir = Path(paths.results) / "diagnostics"
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    json_p = diag_dir / f"diag_ext_ddr_idrid_seed{seed}_{ts}.json"
+    md_p = diag_dir / f"diag_ext_ddr_idrid_seed{seed}_{ts}.md"
+    json_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    md_p.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    print(f"\n[saved] {md_p}\n[saved] {json_p}")
+    return report
 
 
 if __name__ == "__main__":

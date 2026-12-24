@@ -3,12 +3,16 @@
 Compares thresholded QWK (fixed 0.5) vs threshold-free CORN cut AUROCs,
 calibration (ECE, mean P(>=k) vs prevalence), confusion matrices, and a
 read-only cumulative-cutoff search on EyePACS val to separate calibration vs
-representation gaps. Does NOT modify checkpoints, configs, or touch DDR/IDRiD/Messidor-2.
+representation gaps. Saves timestamped MD + JSON summaries under
+`GraphDR/results/diagnostics/`. Does NOT modify checkpoints, configs, or touch
+DDR/IDRiD/Messidor-2.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -63,7 +67,10 @@ def best_cutoff_qwk_diagnostic(cum_probs: np.ndarray, y_true: np.ndarray) -> tup
 
 
 @torch.no_grad()
-def run_val_diagnostics(ablations: tuple[str, ...] = ("A1_retfound_lora", "A2_retfound_phaseat", "A4_full_dual_stream"), seed: int = 42) -> None:
+def run_val_diagnostics(
+    ablations: tuple[str, ...] = ("A1_retfound_lora", "A2_retfound_phaseat", "A4_full_dual_stream"),
+    seed: int = 42,
+) -> dict:
     cfg = load_configs()
     paths = get_paths(cfg)
     exp = cfg["experiments"]
@@ -87,6 +94,9 @@ def run_val_diagnostics(ablations: tuple[str, ...] = ("A1_retfound_lora", "A2_re
         ds = GraphDRDataset(sub, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader, use_images=True, pin_shards=True)
         val_loaders[ds_name] = DataLoader(ds, batch_size=bs, shuffle=False, num_workers=0, collate_fn=collate_graph_dr_batch)
 
+    report: dict = {"seed": seed, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "models": {}}
+    md_lines = [f"# Dev-Val Diagnostics (seed={seed})", f"Generated: {report['timestamp']}", ""]
+
     for ablation in ablations:
         ckpt_p = Path(paths.checkpoints) / ablation / f"seed_{seed}" / "best.pt"
         if not ckpt_p.exists():
@@ -101,7 +111,10 @@ def run_val_diagnostics(ablations: tuple[str, ...] = ("A1_retfound_lora", "A2_re
         ckpt = torch.load(ckpt_p, map_location="cpu", weights_only=False)
         model.load_state_dict(ckpt["model"])
         model.eval()
-        print(f"\n==================== {ablation} (seed={seed}, best_ep={ckpt.get('epoch', '?')}) ====================")
+        best_ep = ckpt.get("epoch", "?")
+        print(f"\n==================== {ablation} (seed={seed}, best_ep={best_ep}) ====================")
+        md_lines.append(f"## {ablation} (best_ep={best_ep})")
+        report["models"][ablation] = {"best_epoch": best_ep, "datasets": {}}
 
         for ds_name, loader in val_loaders.items():
             all_logits, all_grades = [], []
@@ -121,22 +134,56 @@ def run_val_diagnostics(ablations: tuple[str, ...] = ("A1_retfound_lora", "A2_re
             y_true = np.concatenate(all_grades, axis=0)
             probs, preds = decode_corn_logits(logits)
             cond_p = 1.0 / (1.0 + np.exp(-np.clip(logits, -40.0, 40.0)))
-            cum_p = np.cumprod(cond_p, axis=1)  # P(y >= k) for k=1..4
+            cum_p = np.cumprod(cond_p, axis=1)
 
             qwk = float(cohen_kappa_score(y_true, preds, weights="quadratic", labels=[0, 1, 2, 3, 4]))
             mae = float(np.abs(preds - y_true).mean())
             ece = compute_ece(probs, y_true)
-            aurocs = [float(roc_auc_score((y_true >= k + 1).astype(int), cum_p[:, k])) for k in range(4)]
+            aurocs = [round(float(roc_auc_score((y_true >= k + 1).astype(int), cum_p[:, k])), 4) for k in range(4)]
+            mean_auroc = float(np.mean(aurocs))
+            cm = confusion_matrix(y_true, preds, labels=[0, 1, 2, 3, 4])
 
-            print(f"[{ds_name}] n={len(y_true)} | QWK={qwk:.4f} | MAE={mae:.4f} | ECE={ece:.4f} | MeanAUROC={np.mean(aurocs):.4f}")
-            print("  Cut AUROCs (>=1..>=4):", [round(a, 4) for a in aurocs])
-            print("  Mean P(>=k):", [round(float(cum_p[:, k].mean()), 4) for k in range(4)], "| True prev:", [round(float((y_true >= k + 1).mean()), 4) for k in range(4)])
-            print("  Pred counts:", np.bincount(preds, minlength=5).tolist(), "| True counts:", np.bincount(y_true, minlength=5).tolist())
-            print("  Confusion (rows=true 0..4, cols=pred 0..4):\n", confusion_matrix(y_true, preds, labels=[0, 1, 2, 3, 4]))
+            ds_entry = {
+                "n": int(len(y_true)),
+                "qwk": round(qwk, 4),
+                "mae": round(mae, 4),
+                "ece": round(ece, 4),
+                "mean_auroc": round(mean_auroc, 4),
+                "cut_aurocs": aurocs,
+                "mean_p_ge": [round(float(cum_p[:, k].mean()), 4) for k in range(4)],
+                "true_prev_ge": [round(float((y_true >= k + 1).mean()), 4) for k in range(4)],
+                "pred_counts": np.bincount(preds, minlength=5).tolist(),
+                "true_counts": np.bincount(y_true, minlength=5).tolist(),
+                "confusion_matrix": cm.tolist(),
+            }
+
+            print(f"[{ds_name}] n={len(y_true)} | QWK={qwk:.4f} | MAE={mae:.4f} | ECE={ece:.4f} | MeanAUROC={mean_auroc:.4f}")
+            print("  Cut AUROCs (>=1..>=4):", aurocs)
+            print("  Mean P(>=k):", ds_entry["mean_p_ge"], "| True prev:", ds_entry["true_prev_ge"])
+            print("  Pred counts:", ds_entry["pred_counts"], "| True counts:", ds_entry["true_counts"])
+            print("  Confusion (rows=true 0..4, cols=pred 0..4):\n", cm)
+
+            md_lines.append(f"- **{ds_name}** (`n={len(y_true)}`): QWK=`{qwk:.4f}`, MAE=`{mae:.4f}`, ECE=`{ece:.4f}`, MeanAUROC=`{mean_auroc:.4f}`, Cuts=`{aurocs}`")
 
             if ds_name == "eyepacs":
                 opt_qwk, opt_cuts = best_cutoff_qwk_diagnostic(cum_p, y_true)
-                print(f"  [Diag] EyePACS cutoff-tuned QWK={opt_qwk:.4f} (vs fixed 0.5={qwk:.4f}) at cuts={[round(c, 3) for c in opt_cuts]}")
+                ds_entry["tuned_qwk_diag"] = round(opt_qwk, 4)
+                ds_entry["tuned_cuts_diag"] = [round(c, 3) for c in opt_cuts]
+                print(f"  [Diag] EyePACS cutoff-tuned QWK={opt_qwk:.4f} (vs fixed 0.5={qwk:.4f}) at cuts={ds_entry['tuned_cuts_diag']}")
+                md_lines.append(f"  - EyePACS cutoff-tuned QWK=`{opt_qwk:.4f}` at cuts=`{ds_entry['tuned_cuts_diag']}`")
+
+            report["models"][ablation]["datasets"][ds_name] = ds_entry
+        md_lines.append("")
+
+    diag_dir = Path(paths.results) / "diagnostics"
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    json_p = diag_dir / f"diag_val_auroc_seed{seed}_{ts}.json"
+    md_p = diag_dir / f"diag_val_auroc_seed{seed}_{ts}.md"
+    json_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    md_p.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    print(f"\n[saved] {md_p}\n[saved] {json_p}")
+    return report
 
 
 if __name__ == "__main__":
