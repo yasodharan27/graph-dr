@@ -1,0 +1,86 @@
+# GraphDR v2 Experiment & Ablation Matrix (ConvNeXt-Tiny @ 512x512, J-crop recipe)
+# Keeps v1 RETFound checkpoints/CSVs untouched by using C1-C4 model names.
+
+seeds: [42, 123, 2026]
+
+datasets:
+  train_sources: ["aptos2019", "eyepacs"]
+  joint_sampling_ratio:
+    aptos2019: 1
+    eyepacs: 2
+  quarantined: ["messidor2"]   # NEVER loaded in training, validation, or calibration
+  external_val: ["idrid"]
+
+preprocessing:
+  gamma: 1.2
+  clahe_clip_limit: 2.0
+  clahe_tile_grid: [8, 8]
+  crop_grey_threshold: 12
+  crop_lit_fraction: 0.02
+  crop_min_box_fraction: 0.10
+  image_size: 512
+
+vessel_graph:
+  binarize_threshold: 0.4196
+  min_object_size: 32
+  chunk_size: 1000
+  branching_radius_px: 32.0
+  node_in_dim: 6
+  edge_in_dim: 5
+  graph_embed_dim: 256
+
+semantic_stream:
+  arch: "convnext_tiny"
+  backbone: "convnext_tiny"
+  pretrained: true
+  img_size: 512
+  grad_checkpointing: false
+  embed_dim: 256
+
+phase_at:
+  enabled_for: ["C2_convnext_phaseat", "C4_convnext_full"]
+  epsilon: 0.08
+  steps: 1
+  step_size: 0.08
+  clean_loss_weight: 0.5
+
+training:
+  num_grades: 5
+  num_thresholds: 4
+  batch_size: 8
+  grad_accum_steps: 4          # effective batch size = 32
+  amp_dtype: "float16"
+  epochs: 35
+  warmup_epochs: 2
+  lr_scheduler: "cosine"
+  lr_backbone: 1.0e-4
+  lr_head_and_graph: 3.0e-4
+  weight_decay: 0.05
+  exempt_1d_decay: true
+  early_stopping_patience: 8
+  augment: true
+  num_workers: 2
+  # J-crop joint 1:2 APTOS+EyePACS APPROVED_CLASS_WEIGHTS (normalized sum p_c * w_c = 1)
+  corn_class_weights: [0.6456, 1.8421, 1.1954, 2.8293, 2.5958]
+
+ablations:
+  C1_convnext:
+    use_semantic: true
+    use_phase_at: false
+    use_graph: false
+    description: "ConvNeXt-Tiny (512x512) + CORN head (J-crop baseline)"
+  C2_convnext_phaseat:
+    use_semantic: true
+    use_phase_at: true
+    use_graph: false
+    description: "ConvNeXt-Tiny (512x512) + PhaseAT + CORN head"
+  C3_convnext_gat:
+    use_semantic: true
+    use_phase_at: false
+    use_graph: true
+    description: "ConvNeXt-Tiny (512x512) + Vessel GATv2 + Cross-Modal Fusion + CORN"
+  C4_convnext_full:
+    use_semantic: true
+    use_phase_at: true
+    use_graph: true
+    description: "ConvNeXt-Tiny (512x512) + PhaseAT + Vessel GATv2 + Cross-Modal Fusion + CORN"

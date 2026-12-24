@@ -322,16 +322,27 @@ class GraphDRPaths:
         return self
 
 
-def load_configs(config_dir: str | Path | None = None) -> dict[str, Any]:
-    """Load `paths.yaml`, `experiments.yaml`, and `calibration.yaml` into a single dict."""
+def load_configs(
+    config_dir: str | Path | None = None,
+    experiments_config_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Load `paths.yaml`, `experiments*.yaml`, and `calibration.yaml` into a single dict."""
+    repo_root = Path(__file__).resolve().parents[3]
     if config_dir is None:
-        config_dir = Path(__file__).resolve().parents[3] / "configs"
+        config_dir = repo_root / "configs"
     else:
         config_dir = Path(config_dir)
 
     cfg: dict[str, Any] = {}
     for name in ("paths.yaml", "experiments.yaml", "calibration.yaml"):
-        p = config_dir / name
+        if name == "experiments.yaml" and experiments_config_path is not None:
+            p = Path(experiments_config_path)
+            if not p.is_absolute():
+                p = repo_root / p
+            if not p.exists():
+                raise FileNotFoundError(f"Experiments config not found: {p}")
+        else:
+            p = config_dir / name
         if p.exists():
             with open(p, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f) or {}
@@ -513,12 +524,13 @@ def init(
     config_dir: str | Path | None = None,
     need_gpu: bool = False,
     hf_login: bool = True,
+    experiments_config_path: str | Path | None = None,
 ) -> tuple[dict[str, Any], GraphDRPaths]:
     """Initialize a Colab or local GraphDR session."""
     global SESSION_LABEL
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-    cfg = load_configs(config_dir)
+    cfg = load_configs(config_dir, experiments_config_path=experiments_config_path)
     paths = get_paths(cfg)
     paths.ensure()
 

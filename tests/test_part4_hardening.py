@@ -107,7 +107,16 @@ def test_shard_frame_reader_cleanup_and_no_double_preprocess(tmp_path):
 
     out1 = reader.read_frame_rgb01(p1, 1)
     assert np.allclose(out1, 0.25, atol=1e-3)
-    assert len(list(local_cache.glob("*.npy"))) == 1
+    assert len(reader._cached) == 1
+    reader.close()
+
+    # Force disk eviction when free disk is below min_free_gb
+    low_disk_cache = tmp_path / "tmp_shards_low"
+    reader_evict = ShardFrameReader(low_disk_cache, max_cached_shards=1, min_free_gb=1e9)
+    _ = reader_evict.read_frame_rgb01(p0, 0)
+    _ = reader_evict.read_frame_rgb01(p1, 1)
+    assert len(list(low_disk_cache.glob("*.npy"))) == 1
+    reader_evict.close()
 
     with pytest.raises(PreprocessingPathError):
         preprocess_array(np.zeros((64, 64, 3), dtype=np.uint8), is_preprocessed=True)
@@ -527,3 +536,86 @@ def test_seed_major_queue_first_seed_gate_and_eval_graph_norm(tmp_path, capsys):
 
     out_npz = infer_and_save_npz(cfg, paths, "A3_gat_only", 42, use_stub=True)
     assert out_npz.exists()
+
+
+def test_v2_convnext_512_lazy_shard_retention_and_eval_summary(tmp_path, monkeypatch):
+    import shutil
+    from collections import namedtuple
+    import torch
+    from graph_dr.certification.ltt_gate import ScoreScaler
+    from graph_dr.eval_runner import run_certification_from_npz
+    from graph_dr.fusion_head.corn_head import corn_loss, decode_corn_logits
+    from graph_dr.models import ConvNeXtSemanticEncoder
+    from graph_dr.train import build_model_from_config, train_one_run
+
+    # 1. Config selection + C4_convnext_full @ 512x512 forward/backward + 256-d embedding for MedGate
+    cfg_v2 = load_configs(experiments_config_path="configs/experiments_v2.yaml")
+    assert cfg_v2["experiments"]["semantic_stream"]["arch"] == "convnext_tiny"
+    assert cfg_v2["experiments"]["semantic_stream"]["img_size"] == 512
+    assert "C1_convnext" in cfg_v2["experiments"]["ablations"]
+
+    model = build_model_from_config(cfg_v2, "C4_convnext_full", use_stub=True)
+    assert isinstance(model.semantic_encoder, ConvNeXtSemanticEncoder)
+    imgs = torch.rand(2, 3, 512, 512)
+    gx = torch.randn(4, 6)
+    gei = torch.tensor([[0, 1, 2, 3], [1, 0, 3, 2]], dtype=torch.long)
+    gea = torch.rand(4, 5)
+    gb = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    out = model.forward_with_features(images=imgs, graph_x=gx, graph_edge_index=gei, graph_edge_attr=gea, graph_batch=gb)
+    assert out["logits"].shape == (2, 4)
+    assert out["embedding"].shape == (2, 256)
+    loss = corn_loss(out["logits"], torch.tensor([0, 3]), class_weights=cfg_v2["experiments"]["training"]["corn_class_weights"])
+    loss.backward()
+    assert torch.isfinite(loss)
+
+    # MedGate / ScoreScaler compatibility on C4_convnext_full probabilities
+    probs_c4, _ = decode_corn_logits(out["logits"])
+    scaler = ScoreScaler(1.0 - probs_c4.max(axis=1))
+    assert scaler(1.0 - probs_c4.max(axis=1)).shape == (2,)
+
+    # 2. Lazy ShardFrameReader retention when free >= 15 GB, eviction only when free < 15 GB
+    s_dir = tmp_path / "shards_lazy"
+    s_dir.mkdir()
+    p0, p1 = s_dir / "frames_train_000.npy", s_dir / "frames_train_001.npy"
+    np.save(p0, np.full((1, 512, 512, 3), 0.2, dtype=np.float16))
+    np.save(p1, np.full((1, 512, 512, 3), 0.3, dtype=np.float16))
+
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: Usage(100 * 1024**3, 50 * 1024**3, 50 * 1024**3))
+    c_dir = tmp_path / "cache_lazy"
+    r_lazy = ShardFrameReader(c_dir, max_cached_shards=1, min_free_gb=15.0)
+    r_lazy.read_frame_rgb01(p0, 0)
+    r_lazy.read_frame_rgb01(p1, 0)
+    assert len(list(c_dir.glob("*.npy"))) == 2  # kept both while free >= 15 GB
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: Usage(100 * 1024**3, 95 * 1024**3, 5 * 1024**3))
+    r_lazy._evict_disk_if_low()
+    assert len(list(c_dir.glob("*.npy"))) <= 1  # evicted unpinned shard when free < 15 GB
+    r_lazy.close()
+
+    # 3. eval_runner auto-saves diagnostics MD+JSON and reports IDRiD n=100 primary vs n=103 all
+    cfg_v2["calibration"]["ltt"]["n_resplits"] = 10
+    cfg_v2["calibration"]["ordinal_cp"]["n_bootstrap"] = 50
+    rng = np.random.default_rng(7)
+    n_id = 103
+    id_names = [f"idrid_IDRiD_{i:03d}" for i in range(1, n_id + 1)]
+    npz_p = tmp_path / "C1_seed42_eval.npz"
+    logits_np = rng.normal(0, 1.5, size=(n_id + 40, 4))
+    probs_np, preds_np = decode_corn_logits(logits_np)
+    grades_np = rng.integers(0, 5, size=n_id + 40)
+    np.savez(
+        npz_p,
+        image_ids=np.array([f"ap_{i}" for i in range(40)] + id_names),
+        logits=logits_np,
+        probs=probs_np,
+        preds=preds_np,
+        grades=grades_np,
+        quality_tiers=np.array(["Good"] * (n_id + 40)),
+        datasets=np.array(["aptos2019"] * 40 + ["idrid"] * n_id),
+        splits=np.array(["val"] * 40 + ["test"] * n_id),
+    )
+    out_files = run_certification_from_npz(npz_p, tmp_path / "results", cfg_v2)
+    assert out_files["summary_md"].exists() and out_files["summary_json"].exists()
+    summary = json.loads(out_files["summary_json"].read_text(encoding="utf-8"))
+    assert summary["per_dataset"]["idrid_all_n103"]["n"] == 103
+    assert summary["per_dataset"]["idrid_primary_n100"]["n"] == 100

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -91,19 +93,21 @@ def infer_and_save_npz(
     ds = GraphDRDataset(df, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader, use_images=use_images, pin_shards=True)
     loader = DataLoader(ds, batch_size=int(exp["training"]["batch_size"]), shuffle=False, collate_fn=collate_graph_dr_batch)
 
-    logits_list = []
+    logits_list, emb_list = [], []
     for batch in loader:
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-            lg = model(
+            out = model.forward_with_features(
                 images=batch["images"].to(device, non_blocking=True) if batch["images"] is not None else None,
                 graph_x=batch["graph_x"].to(device, non_blocking=True),
                 graph_edge_index=batch["graph_edge_index"].to(device, non_blocking=True),
                 graph_edge_attr=batch["graph_edge_attr"].to(device, non_blocking=True),
                 graph_batch=batch["graph_batch"].to(device, non_blocking=True),
             )
-        logits_list.append(lg.float().cpu().numpy())
+        logits_list.append(out["logits"].float().cpu().numpy())
+        emb_list.append(out["embedding"].float().cpu().numpy())
 
     logits = np.concatenate(logits_list, axis=0)
+    embeddings = np.concatenate(emb_list, axis=0)
     probs, preds = decode_corn_logits(logits)
 
     suffix = "messidor2_final_once" if allow_messidor2_final_once else "eval"
@@ -113,6 +117,7 @@ def infer_and_save_npz(
         out_path,
         image_ids=df["image_id"].to_numpy(),
         logits=logits,
+        embeddings=embeddings,
         probs=probs,
         preds=preds,
         grades=df["grade"].to_numpy(dtype=np.int64),
@@ -209,7 +214,8 @@ def run_certification_from_npz(
     pd.DataFrame(ltt_rows).to_csv(ltt_csv, index=False)
 
     mondrian_csv = out_dir / f"{stem}_mondrian.csv"
-    pd.concat(mondrian_frames, ignore_index=True).to_csv(mondrian_csv, index=False)
+    df_mondrian = pd.concat(mondrian_frames, ignore_index=True) if mondrian_frames else pd.DataFrame()
+    df_mondrian.to_csv(mondrian_csv, index=False)
 
     # 2. Ordinal Conformal Prediction (OCP)
     ocp_rows = []
@@ -230,7 +236,7 @@ def run_certification_from_npz(
     ocp_csv = out_dir / f"{stem}_ocp.csv"
     pd.DataFrame(ocp_rows).to_csv(ocp_csv, index=False)
 
-    # 3. Overall DR Metrics + Bootstrap CI on referable error vs always-wrong baseline
+    # 3. Overall DR Metrics + Per-Dataset Breakdown (including IDRiD n=100 primary vs n=103 all)
     dr_m = compute_dr_metrics(probs[test_mask], grades[test_mask], preds[test_mask])
     boot = paired_bootstrap_ci(
         err_defs["referable_error"][test_mask],
@@ -241,17 +247,62 @@ def run_certification_from_npz(
     metrics_csv = out_dir / f"{stem}_metrics.csv"
     pd.DataFrame([{**dr_m, "ref_err_ci_low": boot["ci_low"], "ref_err_ci_high": boot["ci_high"]}]).to_csv(metrics_csv, index=False)
 
-    return {"ltt": ltt_csv, "mondrian": mondrian_csv, "ocp": ocp_csv, "metrics": metrics_csv}
+    per_ds_summary: dict[str, dict[str, Any]] = {}
+    image_ids = z["image_ids"].astype(str) if "image_ids" in z else np.array([f"img_{i}" for i in range(n)])
+    idrid_exclusions = frozenset({"idrid_IDRiD_088", "idrid_IDRiD_089", "idrid_IDRiD_091", "IDRiD_088", "IDRiD_089", "IDRiD_091"})
+    for ds_name in sorted(set(datasets)):
+        ds_mask = (datasets == ds_name) & (test_mask if (datasets == ds_name).sum() > 0 else True)
+        if not ds_mask.any():
+            ds_mask = datasets == ds_name
+        if ds_name.lower() == "idrid":
+            all_m = compute_dr_metrics(probs[ds_mask], grades[ds_mask], preds[ds_mask])
+            per_ds_summary["idrid_all_n103"] = {"n": int(ds_mask.sum()), **all_m}
+            prim_mask = ds_mask & np.array([iid not in idrid_exclusions for iid in image_ids])
+            if prim_mask.any():
+                prim_m = compute_dr_metrics(probs[prim_mask], grades[prim_mask], preds[prim_mask])
+                per_ds_summary["idrid_primary_n100"] = {"n": int(prim_mask.sum()), **prim_m}
+        else:
+            per_ds_summary[ds_name] = {"n": int(ds_mask.sum()), **compute_dr_metrics(probs[ds_mask], grades[ds_mask], preds[ds_mask])}
+
+    # 4. Auto-save timestamped Markdown + JSON summary under results/diagnostics/
+    diag_dir = out_dir / "diagnostics"
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    summary_payload = {
+        "stem": stem,
+        "timestamp": ts,
+        "overall_test": {**dr_m, "ref_err_ci_low": boot["ci_low"], "ref_err_ci_high": boot["ci_high"]},
+        "per_dataset": per_ds_summary,
+    }
+    summary_json = diag_dir / f"eval_summary_{stem}_{ts}.json"
+    summary_md = diag_dir / f"eval_summary_{stem}_{ts}.md"
+    summary_json.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+
+    md_lines = [f"# Eval Summary: `{stem}`", f"Generated: {ts} UTC", ""]
+    md_lines.append(f"- Overall test: QWK=`{dr_m['qwk']:.4f}`, MacroF1=`{dr_m['macro_f1']:.4f}`, RefAUROC=`{dr_m['referable_auroc']:.4f}`")
+    for ds_k, ds_v in per_ds_summary.items():
+        md_lines.append(f"- **{ds_k}** (`n={ds_v['n']}`): QWK=`{ds_v['qwk']:.4f}`, RefAUROC=`{ds_v['referable_auroc']:.4f}`, SevAUROC=`{ds_v['severe_auroc']:.4f}`")
+    summary_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    return {
+        "ltt": ltt_csv,
+        "mondrian": mondrian_csv,
+        "ocp": ocp_csv,
+        "metrics": metrics_csv,
+        "summary_md": summary_md,
+        "summary_json": summary_json,
+    }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="GraphDR Evaluation & Certification Runner")
     parser.add_argument("--ablation", default="A4_full_dual_stream")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--config", default=None)
     parser.add_argument("--allow-messidor2-final-once", action="store_true")
     args = parser.parse_args()
 
-    cfg = load_configs()
+    cfg = load_configs(experiments_config_path=args.config)
     paths = get_paths(cfg)
     if args.allow_messidor2_final_once:
         print("[eval_runner] Running QUARANTINED Messidor-2 final once-only inference...")

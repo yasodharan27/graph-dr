@@ -48,6 +48,7 @@ from graph_dr.ops.manifests import (
     build_shard_grouped_epoch_indices,
     load_manifest,
 )
+from graph_dr.semantic_stream.convnext_encoder import ConvNeXtSemanticEncoder
 from graph_dr.semantic_stream.phase_at import generate_phase_adversarial, phase_at_loss
 from graph_dr.semantic_stream.retfound_peft import RETFoundLoRAEncoder
 
@@ -126,6 +127,20 @@ def compute_train_graph_norm_stats(
     return n_mean, n_std, e_mean, e_std
 
 
+def _augment_rgb_tensor(img_t: torch.Tensor) -> torch.Tensor:
+    """Train-only J-crop style augmentation: random flip, rot90, and mild brightness/contrast."""
+    if torch.rand(()) < 0.5:
+        img_t = torch.flip(img_t, dims=[2])
+    if torch.rand(()) < 0.5:
+        img_t = torch.flip(img_t, dims=[1])
+    k = int(torch.randint(0, 4, ()).item())
+    if k > 0:
+        img_t = torch.rot90(img_t, k=k, dims=[1, 2])
+    contrast = float(0.9 + 0.2 * torch.rand(()).item())
+    brightness = float(-0.05 + 0.10 * torch.rand(()).item())
+    return (img_t * contrast + brightness).clamp(0.0, 1.0)
+
+
 class GraphDRDataset(Dataset):
     """Dataset returning `(rgb_float_tensor, graph_data, grade, image_id)`."""
 
@@ -139,6 +154,7 @@ class GraphDRDataset(Dataset):
         use_images: bool = True,
         pin_shards: bool = False,
         pin_datasets: tuple[str, ...] = (),
+        augment: bool = False,
     ):
         assert_no_quarantined(df, context="GraphDRDataset")
         self.df = df.reset_index(drop=True)
@@ -149,6 +165,7 @@ class GraphDRDataset(Dataset):
         self.use_images = use_images
         self.pin_shards = pin_shards
         self.pin_datasets = {d.strip().lower() for d in pin_datasets}
+        self.augment = augment
 
     def __len__(self) -> int:
         return len(self.df)
@@ -188,6 +205,9 @@ class GraphDRDataset(Dataset):
                 img_t = torch.from_numpy(rgb).permute(2, 0, 1).float() / 255.0
             else:
                 img_t = torch.zeros((3, self.img_size, self.img_size), dtype=torch.float32)
+
+        if self.use_images and self.augment:
+            img_t = _augment_rgb_tensor(img_t)
 
         g = self.graph_lookup.get(img_id) or dummy_graph(image_id=img_id)
         return img_t, g, grade, img_id
@@ -239,18 +259,29 @@ def build_model_from_config(cfg: dict[str, Any], ablation: str, use_stub: bool =
 
     sem_enc = None
     if ab_cfg["use_semantic"]:
-        sem_enc = RETFoundLoRAEncoder(
-            backbone_name=sem_cfg["backbone"],
-            pretrained_hf_repo=None if use_stub else sem_cfg["retfound_hf_repo"],
-            img_size=int(sem_cfg.get("img_size", 224)),
-            out_dim=int(sem_cfg["embed_dim"]),
-            lora_r=int(sem_cfg["lora_r"]),
-            lora_alpha=int(sem_cfg["lora_alpha"]),
-            lora_dropout=float(sem_cfg["lora_dropout"]),
-            target_modules=tuple(sem_cfg["lora_target_modules"]),
-            grad_checkpointing=bool(sem_cfg["grad_checkpointing"]),
-            use_stub=use_stub,
-        )
+        arch = str(sem_cfg.get("arch", "retfound_lora")).lower()
+        if arch == "convnext_tiny":
+            sem_enc = ConvNeXtSemanticEncoder(
+                backbone_name=sem_cfg.get("backbone", "convnext_tiny"),
+                pretrained=False if use_stub else bool(sem_cfg.get("pretrained", True)),
+                img_size=int(sem_cfg.get("img_size", 512)),
+                out_dim=int(sem_cfg["embed_dim"]),
+                grad_checkpointing=bool(sem_cfg.get("grad_checkpointing", False)),
+                use_stub=use_stub,
+            )
+        else:
+            sem_enc = RETFoundLoRAEncoder(
+                backbone_name=sem_cfg["backbone"],
+                pretrained_hf_repo=None if use_stub else sem_cfg["retfound_hf_repo"],
+                img_size=int(sem_cfg.get("img_size", 224)),
+                out_dim=int(sem_cfg["embed_dim"]),
+                lora_r=int(sem_cfg["lora_r"]),
+                lora_alpha=int(sem_cfg["lora_alpha"]),
+                lora_dropout=float(sem_cfg["lora_dropout"]),
+                target_modules=tuple(sem_cfg["lora_target_modules"]),
+                grad_checkpointing=bool(sem_cfg["grad_checkpointing"]),
+                use_stub=use_stub,
+            )
 
     graph_enc = None
     if ab_cfg["use_graph"]:
@@ -360,6 +391,7 @@ def train_one_run(
         use_images=use_images,
         pin_shards=False,
         pin_datasets=pin_train_datasets,
+        augment=bool(tr_cfg.get("augment", False)),
     )
 
     aptos_val_df = val_df[val_df["dataset"].str.lower() == "aptos2019"].reset_index(drop=True)
@@ -379,18 +411,49 @@ def train_one_run(
     if model.graph_encoder is not None and graph_lookup:
         nm, ns, em, es = compute_train_graph_norm_stats(graph_lookup, train_df["image_id"].astype(str).tolist())
         model.graph_encoder.set_norm_stats(nm, ns, em, es)
-    param_groups = []
+
+    wd = float(tr_cfg["weight_decay"])
+    exempt_1d = bool(tr_cfg.get("exempt_1d_decay", False))
+
+    def _add_param_groups(groups: list[dict[str, Any]], params, lr: float) -> None:
+        p_list = [p for p in params if p.requires_grad]
+        if not p_list:
+            return
+        if exempt_1d:
+            decay_p = [p for p in p_list if p.ndim >= 2]
+            no_decay_p = [p for p in p_list if p.ndim < 2]
+            if decay_p:
+                groups.append({"params": decay_p, "lr": lr, "weight_decay": wd})
+            if no_decay_p:
+                groups.append({"params": no_decay_p, "lr": lr, "weight_decay": 0.0})
+        else:
+            groups.append({"params": p_list, "lr": lr, "weight_decay": wd})
+
+    param_groups: list[dict[str, Any]] = []
     if model.semantic_encoder is not None:
-        param_groups.append({"params": [p for p in model.semantic_encoder.parameters() if p.requires_grad], "lr": float(tr_cfg["lr_backbone_lora"])})
+        lr_sem = float(tr_cfg.get("lr_backbone", tr_cfg.get("lr_backbone_lora", 1.0e-4)))
+        _add_param_groups(param_groups, model.semantic_encoder.parameters(), lr_sem)
     head_params = list(model.corn_head.parameters())
     if model.graph_encoder is not None:
         head_params += list(model.graph_encoder.parameters())
     if model.fusion is not None:
         head_params += list(model.fusion.parameters())
-    param_groups.append({"params": head_params, "lr": float(tr_cfg["lr_head_and_graph"])})
+    _add_param_groups(param_groups, head_params, float(tr_cfg["lr_head_and_graph"]))
 
-    optimizer = torch.optim.AdamW(param_groups, weight_decay=float(tr_cfg["weight_decay"]))
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=2)
+    optimizer = torch.optim.AdamW(param_groups, weight_decay=wd)
+    total_epochs = max_epochs if max_epochs is not None else int(tr_cfg["epochs"])
+    sched_kind = str(tr_cfg.get("lr_scheduler", "plateau")).lower()
+    warmup_ep = int(tr_cfg.get("warmup_epochs", 0))
+    if sched_kind == "cosine":
+        def _lr_lambda(ep: int) -> float:
+            if warmup_ep > 0 and ep < warmup_ep:
+                return float(ep + 1) / float(warmup_ep)
+            denom = max(1, total_epochs - warmup_ep)
+            prog = min(1.0, float(ep - warmup_ep) / float(denom))
+            return 0.5 * (1.0 + float(np.cos(np.pi * prog)))
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+    else:
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=2)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     ckpt_dir = Path(paths.checkpoints) / ablation / f"seed_{seed}"
@@ -424,7 +487,6 @@ def train_one_run(
         no_improve = int(state.get("no_improve", 0))
         print(f"[train] Resumed {ablation} seed={seed} from epoch {start_epoch} (best_qwk={best_qwk:.4f})")
 
-    total_epochs = max_epochs if max_epochs is not None else int(tr_cfg["epochs"])
     class_weights = tuple(tr_cfg.get("corn_class_weights", PREREGISTERED_CLASS_WEIGHTS))
     use_phase_at = bool(ab_cfg["use_phase_at"])
     ratio_a = int(exp["datasets"]["joint_sampling_ratio"]["aptos2019"])
@@ -539,7 +601,10 @@ def train_one_run(
             heartbeat_fn()
         shard_copies = shard_reader.reset_copy_count() if shard_reader is not None else 0
         mean_val_qwk = float(np.mean(list(val_by_ds.values()))) if val_by_ds else 0.0
-        scheduler.step(mean_val_qwk)
+        if sched_kind == "cosine":
+            scheduler.step()
+        else:
+            scheduler.step(mean_val_qwk)
 
         if mean_val_qwk > best_qwk:
             best_qwk = mean_val_qwk

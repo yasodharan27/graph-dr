@@ -77,7 +77,7 @@ class CrossModalFusion(nn.Module):
 
 
 class GraphDRModel(nn.Module):
-    """Unified ablation-aware model supporting A1, A2, A3, and A4."""
+    """Unified ablation-aware model supporting A1-A4 and C1-C4."""
 
     def __init__(
         self,
@@ -95,6 +95,41 @@ class GraphDRModel(nn.Module):
         self.fusion = fusion
         self.corn_head = CORNHead(in_dim=embed_dim, num_thresholds=num_thresholds)
 
+    def forward_with_features(
+        self,
+        images: torch.Tensor | None = None,
+        graph_x: torch.Tensor | None = None,
+        graph_edge_index: torch.Tensor | None = None,
+        graph_edge_attr: torch.Tensor | None = None,
+        graph_batch: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Return logits plus backbone-agnostic 256-d pre-CORN embeddings for MedGate/calibration."""
+        if self.semantic_encoder is not None and self.graph_encoder is None:
+            assert images is not None
+            sem_cls, _ = self.semantic_encoder(images)
+            return {"logits": self.corn_head(sem_cls), "embedding": sem_cls, "sem_cls": sem_cls}
+
+        if self.graph_encoder is not None and self.semantic_encoder is None:
+            assert graph_x is not None
+            graph_embed, _ = self.graph_encoder(graph_x, graph_edge_index, graph_edge_attr, graph_batch)
+            return {"logits": self.corn_head(graph_embed), "embedding": graph_embed, "graph_embed": graph_embed}
+
+        if self.semantic_encoder is not None and self.graph_encoder is not None and self.fusion is not None:
+            assert images is not None and graph_x is not None
+            sem_cls, sem_tokens = self.semantic_encoder(images)
+            graph_embed, node_embed = self.graph_encoder(graph_x, graph_edge_index, graph_edge_attr, graph_batch)
+            if graph_batch is None:
+                graph_batch = torch.zeros(graph_x.size(0), dtype=torch.long, device=graph_x.device)
+            fused = self.fusion(sem_cls, sem_tokens, graph_embed, node_embed, graph_batch)
+            return {
+                "logits": self.corn_head(fused),
+                "embedding": fused,
+                "sem_cls": sem_cls,
+                "graph_embed": graph_embed,
+            }
+
+        raise ValueError(f"Invalid module configuration for ablation={self.ablation!r}")
+
     def forward(
         self,
         images: torch.Tensor | None = None,
@@ -103,23 +138,10 @@ class GraphDRModel(nn.Module):
         graph_edge_attr: torch.Tensor | None = None,
         graph_batch: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if self.ablation in ("A1_retfound_lora", "A2_retfound_phaseat"):
-            assert self.semantic_encoder is not None and images is not None
-            sem_cls, _ = self.semantic_encoder(images)
-            return self.corn_head(sem_cls)
-
-        if self.ablation == "A3_gat_only":
-            assert self.graph_encoder is not None and graph_x is not None
-            graph_embed, _ = self.graph_encoder(graph_x, graph_edge_index, graph_edge_attr, graph_batch)
-            return self.corn_head(graph_embed)
-
-        if self.ablation == "A4_full_dual_stream":
-            assert self.semantic_encoder is not None and self.graph_encoder is not None and self.fusion is not None
-            sem_cls, sem_tokens = self.semantic_encoder(images)
-            graph_embed, node_embed = self.graph_encoder(graph_x, graph_edge_index, graph_edge_attr, graph_batch)
-            if graph_batch is None:
-                graph_batch = torch.zeros(graph_x.size(0), dtype=torch.long, device=graph_x.device)
-            fused = self.fusion(sem_cls, sem_tokens, graph_embed, node_embed, graph_batch)
-            return self.corn_head(fused)
-
-        raise ValueError(f"Unknown ablation: {self.ablation!r}")
+        return self.forward_with_features(
+            images=images,
+            graph_x=graph_x,
+            graph_edge_index=graph_edge_index,
+            graph_edge_attr=graph_edge_attr,
+            graph_batch=graph_batch,
+        )["logits"]

@@ -180,18 +180,26 @@ def extract_ddr_tar(tar_path: str | Path, dest_dir: str | Path = "/content/ddr_r
 
 
 class ShardFrameReader:
-    """Bounded-disk reader for `crop-frames-v1` `.npy` shards (`float16`, `(N, 512, 512, 3)`, RGB `[0, 1]`)."""
+    """Bounded-disk reader for `crop-frames-v1` `.npy` shards (`float16`, `(N, 512, 512, 3)`, RGB `[0, 1]`).
+
+    Keeps rotating shards on local disk as long as `free_gb >= min_free_gb` (default 15.0 GB)
+    so later epochs reuse local files without re-copying from Drive FUSE; evicts oldest unpinned
+    `.npy` files only when free disk drops below `min_free_gb`.
+    """
 
     def __init__(
         self,
         local_cache_dir: str | Path = "/content/tmp_shards",
         max_cached_shards: int = 2,
         on_copy_fn: Callable[[], None] | None = None,
+        min_free_gb: float = 15.0,
     ):
         self.local_cache_dir = Path(local_cache_dir)
         self.local_cache_dir.mkdir(parents=True, exist_ok=True)
         self.max_cached_shards = max(1, int(max_cached_shards))
+        self.min_free_gb = float(min_free_gb)
         self._cached: OrderedDict[str, tuple[Path, np.ndarray]] = OrderedDict()
+        self._disk_lru: OrderedDict[Path, None] = OrderedDict()
         self._pinned_files: set[Path] = set()
         self.copy_count: int = 0
         self.on_copy_fn = on_copy_fn
@@ -212,6 +220,26 @@ class ShardFrameReader:
                 pass
             del old_arr
 
+    def _evict_disk_if_low(self) -> None:
+        """Evict oldest unpinned local `.npy` shards only when free disk < `min_free_gb`."""
+        while self._disk_lru:
+            free_gb = shutil.disk_usage(self.local_cache_dir).free / (1024.0 ** 3)
+            if free_gb >= self.min_free_gb:
+                break
+            victim = None
+            for cand in self._disk_lru:
+                if cand not in self._pinned_files:
+                    victim = cand
+                    break
+            if victim is None:
+                break
+            self._disk_lru.pop(victim, None)
+            if victim.exists():
+                try:
+                    victim.unlink()
+                except OSError:
+                    pass
+
     def _load_local_mmap(self, shard_path: str | Path, pin: bool = False) -> tuple[Path, np.ndarray]:
         src = Path(shard_path)
         local_file = self.local_cache_dir / f"{src.parent.parent.name}_{src.name}"
@@ -221,6 +249,7 @@ class ShardFrameReader:
         src_size = src.stat().st_size if src.exists() else -1
         needs_copy = not local_file.exists() or (src_size >= 0 and local_file.stat().st_size != src_size)
         if needs_copy:
+            self._evict_disk_if_low()
             if self.on_copy_fn is not None:
                 self.on_copy_fn()
             t0 = time.time()
@@ -237,6 +266,9 @@ class ShardFrameReader:
             if self.on_copy_fn is not None:
                 self.on_copy_fn()
 
+        self._disk_lru[local_file] = None
+        self._disk_lru.move_to_end(local_file)
+
         arr = np.load(local_file, mmap_mode="r")
         if arr.ndim != 4 or arr.shape[1:] != (512, 512, 3):
             raise ValueError(f"Unexpected shard shape {arr.shape} in {shard_path}")
@@ -247,8 +279,11 @@ class ShardFrameReader:
     def _get_shard_array(self, shard_path: str | Path, pin: bool = False) -> np.ndarray:
         key = str(shard_path)
         if key in self._cached:
+            local_file = self._cached[key][0]
             if pin:
-                self._pinned_files.add(self._cached[key][0])
+                self._pinned_files.add(local_file)
+            self._disk_lru[local_file] = None
+            self._disk_lru.move_to_end(local_file)
             self._cached.move_to_end(key)
             return self._cached[key][1]
 
@@ -260,11 +295,7 @@ class ShardFrameReader:
             except Exception:
                 pass
             del old_arr
-            if old_local not in self._pinned_files and old_local.exists():
-                try:
-                    old_local.unlink()
-                except OSError:
-                    pass
+            self._evict_disk_if_low()
 
         local_file, arr = self._load_local_mmap(shard_path, pin=pin)
         self._cached[key] = (local_file, arr)
