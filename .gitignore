@@ -15,3 +15,4 @@ build/
 *.npz
 logs/
 PROGRESS.md
+docs/

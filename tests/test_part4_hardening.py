@@ -619,3 +619,118 @@ def test_v2_convnext_512_lazy_shard_retention_and_eval_summary(tmp_path, monkeyp
     summary = json.loads(out_files["summary_json"].read_text(encoding="utf-8"))
     assert summary["per_dataset"]["idrid_all_n103"]["n"] == 103
     assert summary["per_dataset"]["idrid_primary_n100"]["n"] == 100
+
+
+def test_stage04_v2_seed42_only_ext_cache_and_certification(tmp_path):
+    from pathlib import Path
+    import cv2
+    import torch
+    from graph_dr.eval_runner import run_eval_stage
+    from graph_dr.graph_stream.vessel_to_graph import make_graph_data
+    from graph_dr.ops.colab_runner import run_stage_with_logging
+    from graph_dr.ops.manifests import save_manifest
+    from graph_dr.train import build_model_from_config
+
+    cfg = load_configs(experiments_config_path="configs/experiments_v2.yaml")
+    cfg["paths"]["paths"]["drive_root"] = str(tmp_path / "GraphDR")
+    cfg["paths"]["paths"]["local_root"] = str(tmp_path / "work")
+    cfg["paths"]["paths"]["local_tmp_shards"] = str(tmp_path / "tmp_shards")
+    cfg["paths"]["paths"]["local_ddr_raw"] = str(tmp_path / "ddr_raw")
+    cfg["calibration"]["ltt"]["n_resplits"] = 10
+    cfg["calibration"]["ordinal_cp"]["n_bootstrap"] = 50
+    cfg["experiments"]["training"]["batch_size"] = 8
+    paths = get_paths(cfg).ensure()
+
+    # Build tiny manifest with aptos val, eyepacs val, ddr (primary+broader), idrid (100+3), train rows (no messidor2)
+    rows = []
+    # Train rows for graph norm
+    for i in range(4):
+        rows.append({"image_id": f"tr_{i}", "dataset": "aptos2019", "split": "train", "source_kind": "raw_file", "raw_path": None, "shard_path": None, "shard_index": -1, "is_preprocessed": False, "grade": i % 5, "quality_tier": "Good", "ddr_is_primary": True, "camera_family": "topcon"})
+    # Val rows (disjoint dataset from DDR/IDRiD -> tests cross-domain Good/Usable Mondrian)
+    for i in range(30):
+        rows.append({"image_id": f"apv_{i}", "dataset": "aptos2019", "split": "val", "source_kind": "raw_file", "raw_path": None, "shard_path": None, "shard_index": -1, "is_preprocessed": False, "grade": i % 5, "quality_tier": "Good" if i % 2 == 0 else "Usable", "ddr_is_primary": True, "camera_family": "unknown"})
+    for i in range(30):
+        rows.append({"image_id": f"epv_{i}", "dataset": "eyepacs", "split": "val", "source_kind": "raw_file", "raw_path": None, "shard_path": None, "shard_index": -1, "is_preprocessed": False, "grade": i % 5, "quality_tier": "Good" if i % 2 == 0 else "Usable", "ddr_is_primary": True, "camera_family": "unknown"})
+    # DDR primary + non-primary
+    for i in range(25):
+        iid = f"ddr_{i}"
+        cv2.imwrite(str(Path(paths.preprocessed_cache) / f"{iid}.png"), np.full((64, 64, 3), 120, dtype=np.uint8))
+        rows.append({"image_id": iid, "dataset": "ddr", "split": "test", "source_kind": "raw_file", "raw_path": None, "shard_path": None, "shard_index": -1, "is_preprocessed": False, "grade": i % 5, "quality_tier": "Good" if i % 3 != 0 else "Usable", "ddr_is_primary": i < 20, "camera_family": "topcon" if i < 15 else "canon"})
+    # IDRiD 6 images including IDRiD_088/089/091
+    for iid in ["idrid_IDRiD_001", "idrid_IDRiD_002", "idrid_IDRiD_003", "idrid_IDRiD_088", "idrid_IDRiD_089", "idrid_IDRiD_091"]:
+        cv2.imwrite(str(Path(paths.preprocessed_cache) / f"{iid}.png"), np.full((64, 64, 3), 140, dtype=np.uint8))
+        rows.append({"image_id": iid, "dataset": "idrid", "split": "test", "source_kind": "raw_file", "raw_path": None, "shard_path": None, "shard_index": -1, "is_preprocessed": False, "grade": 2, "quality_tier": "Good", "ddr_is_primary": True, "camera_family": "kowa"})
+
+    df_m = pd.DataFrame(rows)
+    save_manifest(df_m, paths.master_manifest_path)
+
+    # Save graph chunk covering all image_ids with distinct train stats
+    g_tr = make_graph_data(
+        x=torch.tensor([[10.0, 20.0, 3.0, 4.0, 0.8, 1.0], [14.0, 24.0, 1.0, 2.0, 0.9, 0.0]]),
+        edge_index=torch.tensor([[0, 1], [1, 0]], dtype=torch.long),
+        edge_attr=torch.tensor([[5.0, 10.0, 2.0, 3.0, 0.8], [5.0, 10.0, 2.0, 3.0, 0.8]]),
+    )
+    torch.save({iid: g_tr for iid in df_m["image_id"]}, Path(paths.graph_cache) / "graphs_chunk_0000.pt")
+
+    # Save seed-42 best.pt ONLY for C1..C4 (no seeds 123/2026)
+    for ab in cfg["experiments"]["ablations"]:
+        m = build_model_from_config(cfg, ab, use_stub=True)
+        ckpt_p = Path(paths.checkpoints) / ab / "seed_42" / "best.pt"
+        ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"epoch": 0, "model": m.state_dict(), "best_qwk": 0.5}, ckpt_p)
+
+    # Run Stage 04 for seed 42 ONLY across all C1..C4
+    state = run_stage_with_logging(
+        "04_certify_eval",
+        lambda: run_eval_stage(cfg, paths, run_action="continue_run", target_ablation="all", target_seed=42, seed_stage="first_seed", use_stub=True),
+        paths,
+    )
+    assert state["done_count"] == 4 and state["total_jobs"] == 12
+    assert state["_stage_status"] == "running"
+
+    # External PNGs cached once in local_ext_images
+    local_ext = Path(paths.local_root) / "local_ext_images"
+    assert len(list(local_ext.glob("*.png"))) == 31  # 25 ddr + 6 idrid
+
+    # Check diagnostics for C4_convnext_full include ddr_primary, ddr_broader, idrid_primary, MedGate/LTT/Mondrian/OCP, cuts, CM
+    diag_files = sorted((Path(paths.results) / "diagnostics").glob("eval_summary_C4_convnext_full_seed42_eval_*.json"))
+    assert len(diag_files) == 1
+    payload = json.loads(diag_files[0].read_text(encoding="utf-8"))
+    assert "ddr_primary" in payload["per_dataset"] and "ddr_broader" in payload["per_dataset"]
+    assert payload["per_dataset"]["ddr_primary"]["n"] == 20 and payload["per_dataset"]["ddr_broader"]["n"] == 25
+    assert payload["per_dataset"]["idrid_primary_n100"]["n"] == 3 and payload["per_dataset"]["idrid_all_n103"]["n"] == 6
+    assert "cut_aurocs" in payload["per_dataset"]["ddr_primary"] and len(payload["per_dataset"]["ddr_primary"]["confusion_matrix"]) == 5
+    assert "test_referable_err_auroc" in payload["medgate_score"]
+    assert len(payload["ltt_alpha010_delta010"]) >= 1
+    assert len(payload["mondrian_alpha010_delta010"]) >= 1
+    assert len(payload["ocp_target090"]) >= 1
+    df_mond = pd.read_csv(Path(paths.results) / "C4_convnext_full_seed42_eval_mondrian.csv")
+    assert set(df_mond[df_mond["strata_mode"] == "quality_tier_transfer"]["subgroup"]) == {"Good", "Usable"}
+
+    # Also confirm cross-domain quality_tier_transfer certifies non-zero answered cells on low-error predictions
+    from graph_dr.eval_runner import run_certification_from_npz
+    from graph_dr.fusion_head.corn_head import decode_corn_logits
+    n_cal, n_ext = 80, 60
+    lg_cal = np.tile(np.array([[3.0, 3.0, -3.0, -3.0]]), (n_cal + n_ext, 1))  # confident grade 2
+    pr_cal, pd_cal = decode_corn_logits(lg_cal)
+    gr_cal = np.full(n_cal + n_ext, 2, dtype=np.int64)
+    cal_npz = tmp_path / "cal_transfer_ok.npz"
+    np.savez(
+        cal_npz,
+        image_ids=np.array([f"v_{i}" for i in range(n_cal)] + [f"d_{i}" for i in range(n_ext)]),
+        logits=lg_cal,
+        probs=pr_cal,
+        preds=pd_cal,
+        grades=gr_cal,
+        quality_tiers=np.where(np.arange(n_cal + n_ext) % 2 == 0, "Good", "Usable"),
+        datasets=np.array(["aptos2019"] * n_cal + ["ddr"] * n_ext),
+        splits=np.array(["val"] * n_cal + ["test"] * n_ext),
+        ddr_is_primary=np.ones(n_cal + n_ext, dtype=bool),
+        camera_family=np.array(["unknown"] * n_cal + ["topcon"] * n_ext),
+    )
+    run_certification_from_npz(cal_npz, tmp_path / "res_transfer", cfg)
+    df_mond2 = pd.read_csv(tmp_path / "res_transfer" / "cal_transfer_ok_mondrian.csv")
+    assert df_mond2[df_mond2["strata_mode"] == "quality_tier_transfer"]["n_answered"].sum() > 0
+
+    # Combined comparison MD generated
+    assert len(list((Path(paths.results) / "diagnostics").glob("eval_compare_seed42_*.md"))) == 1
