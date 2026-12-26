@@ -734,3 +734,85 @@ def test_stage04_v2_seed42_only_ext_cache_and_certification(tmp_path):
 
     # Combined comparison MD generated
     assert len(list((Path(paths.results) / "diagnostics").glob("eval_compare_seed42_*.md"))) == 1
+
+
+def test_ablation_allowlist_and_diag_qwk_gap(tmp_path):
+    import sys
+    from pathlib import Path
+    from graph_dr.fusion_head.corn_head import decode_corn_logits
+    from graph_dr.train import build_ablation_jobs, run_ablation_queue, run_ablation_stage
+
+    cfg = load_configs(experiments_config_path="configs/experiments_v2.yaml")
+    cfg["paths"]["paths"]["drive_root"] = str(tmp_path / "GraphDR")
+    paths = get_paths(cfg).ensure()
+
+    allow = ["C1_convnext", "C3_convnext_gat"]
+    jobs = build_ablation_jobs(cfg, seed_stage="all", ablation_allowlist=allow)
+    assert len(jobs) == 6
+    assert [j["id"] for j in jobs] == [
+        "train_C1_convnext_s42",
+        "train_C3_convnext_gat_s42",
+        "train_C1_convnext_s123",
+        "train_C3_convnext_gat_s123",
+        "train_C1_convnext_s2026",
+        "train_C3_convnext_gat_s2026",
+    ]
+
+    with pytest.raises(ValueError):
+        run_ablation_queue(cfg, paths, run_action="continue_run", target_ablation="C2_convnext_phaseat", target_seed=123, ablation_allowlist=allow)
+
+    # Even if C2/C4 have seed-42 DONE.json on Drive, allowlist tracks 6/6 for C1+C3 only
+    for ab in cfg["experiments"]["ablations"]:
+        d42 = Path(paths.checkpoints) / ab / "seed_42"
+        d42.mkdir(parents=True, exist_ok=True)
+        (d42 / "DONE.json").write_text('{"done": true}', encoding="utf-8")
+
+    st_partial = run_ablation_stage(cfg, paths, run_action="status", seed_stage="all", ablation_allowlist=allow)
+    assert st_partial["done_count"] == 2 and st_partial["total_jobs"] == 6
+    assert st_partial["_stage_status"] == "running"
+
+    for ab in allow:
+        for sd in (123, 2026):
+            d = Path(paths.checkpoints) / ab / f"seed_{sd}"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "DONE.json").write_text('{"done": true}', encoding="utf-8")
+
+    st_done = run_ablation_stage(cfg, paths, run_action="status", seed_stage="all", ablation_allowlist=allow)
+    assert st_done["done_count"] == 6 and st_done["total_jobs"] == 6
+    assert st_done["_stage_status"] == "passed"
+
+    # Verify scripts/diag_qwk_gap.py runs cleanly and saves MD + JSON
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from diag_qwk_gap import run_qwk_gap_diagnostic
+
+    res_dir = tmp_path / "res_diag"
+    res_dir.mkdir()
+    rng = np.random.default_rng(42)
+    ids = np.array(
+        [f"ap_{i}" for i in range(40)]
+        + [f"ep_{i}" for i in range(60)]
+        + [f"ddr_{i}" for i in range(250)]
+        + [f"idrid_IDRiD_{i:03d}" for i in range(1, 21)]
+    )
+    ds_arr = np.array(["aptos2019"] * 40 + ["eyepacs"] * 60 + ["ddr"] * 250 + ["idrid"] * 20)
+    sp_arr = np.array(["val"] * 100 + ["test"] * 270)
+    grades = np.tile(np.arange(5), len(ids) // 5 + 1)[: len(ids)]
+    for ab in allow:
+        lg = rng.normal(0, 1.0, size=(len(ids), 4))
+        pr, pd_g = decode_corn_logits(lg)
+        np.savez(
+            res_dir / f"{ab}_seed42_eval.npz",
+            image_ids=ids,
+            logits=lg,
+            probs=pr,
+            preds=pd_g,
+            grades=grades,
+            datasets=ds_arr,
+            splits=sp_arr,
+            ddr_is_primary=np.ones(len(ids), dtype=bool),
+        )
+    md_p, json_p, out_dict = run_qwk_gap_diagnostic(res_dir, seed=42, suffix="eval", run_tta=False)
+    assert md_p.exists() and json_p.exists()
+    assert "Blend_C1_C3_50_50" in out_dict["models"]

@@ -661,11 +661,22 @@ def train_one_run(
 def build_ablation_jobs(
     cfg: dict[str, Any],
     seed_stage: str = "all",
+    ablation_allowlist: list[str] | tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
-    """Order jobs seed-major (`[42 for A1..A4], [123 for A1..A4], [2026 for A1..A4]`)."""
+    """Order jobs seed-major (`[42 for ablations], [123 ...], [2026 ...]`), optionally filtered by allowlist."""
     if seed_stage not in ("first_seed", "all"):
         raise ValueError(f"Unknown seed_stage={seed_stage!r}; expected 'first_seed' | 'all'.")
-    ablations = list(cfg["experiments"]["ablations"].keys())
+    available = list(cfg["experiments"]["ablations"].keys())
+    if ablation_allowlist is not None:
+        allow_set = {str(a) for a in ablation_allowlist}
+        unknown = sorted(allow_set - set(available))
+        if unknown:
+            raise ValueError(f"Unknown ablations in allowlist {unknown}; available={available}")
+        ablations = [ab for ab in available if ab in allow_set]
+        if not ablations:
+            raise ValueError("ablation_allowlist produced an empty job list.")
+    else:
+        ablations = available
     all_seeds = [int(s) for s in cfg["experiments"]["seeds"]]
     seeds = [all_seeds[0]] if seed_stage == "first_seed" else all_seeds
     return [{"id": f"train_{ab}_s{s}", "ablation": ab, "seed": s} for s in seeds for ab in ablations]
@@ -678,10 +689,14 @@ def run_ablation_queue(
     target_ablation: str | None = None,
     target_seed: int | None = None,
     seed_stage: str = "all",
+    ablation_allowlist: list[str] | tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """Run or inspect seed-major `(ablation, seed)` training jobs via `colab_runner.run_job_queue`."""
     effective_stage = "all" if run_action == "continue_run" else seed_stage
-    jobs = build_ablation_jobs(cfg, seed_stage=effective_stage)
+    jobs = build_ablation_jobs(cfg, seed_stage=effective_stage, ablation_allowlist=ablation_allowlist)
+    if run_action == "continue_run" and target_ablation and ablation_allowlist is not None:
+        if target_ablation not in set(ablation_allowlist):
+            raise ValueError(f"target_ablation={target_ablation!r} is excluded by ablation_allowlist={list(ablation_allowlist)}")
     target_id = f"train_{target_ablation}_s{target_seed}" if target_ablation and target_seed else None
 
     stale_min = float(cfg["paths"].get("ops", {}).get("stale_lock_minutes", 15))
@@ -703,8 +718,9 @@ def run_ablation_stage(
     target_ablation: str | None = None,
     target_seed: int | None = None,
     seed_stage: str = "first_seed",
+    ablation_allowlist: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Run ablation queue with `seed_stage` gate and keep status 'running' until all 12/12 finish."""
+    """Run ablation queue with `seed_stage` & `ablation_allowlist`, keeping status 'running' until queue is complete."""
     run_ablation_queue(
         cfg,
         paths,
@@ -712,8 +728,9 @@ def run_ablation_stage(
         target_ablation=target_ablation,
         target_seed=target_seed,
         seed_stage=seed_stage,
+        ablation_allowlist=ablation_allowlist,
     )
-    all_jobs = build_ablation_jobs(cfg, seed_stage="all")
+    all_jobs = build_ablation_jobs(cfg, seed_stage="all", ablation_allowlist=ablation_allowlist)
     done_jobs = [
         f"{j['ablation']}/seed_{j['seed']}"
         for j in all_jobs
@@ -722,7 +739,7 @@ def run_ablation_stage(
     if seed_stage == "first_seed":
         first_seed = int(cfg["experiments"]["seeds"][0])
         seed_done = [j for j in done_jobs if j.endswith(f"seed_{first_seed}")]
-        n_ab = len(cfg["experiments"]["ablations"])
+        n_ab = len({j["ablation"] for j in all_jobs})
         if len(seed_done) == n_ab and len(done_jobs) < len(all_jobs):
             print(
                 f"[gate] All seed-{first_seed} jobs complete ({len(done_jobs)}/{len(all_jobs)} total). "
@@ -736,4 +753,5 @@ def run_ablation_stage(
         "total_jobs": len(all_jobs),
         "completed_jobs": done_jobs,
         "seed_stage": seed_stage,
+        "ablation_allowlist": list(ablation_allowlist) if ablation_allowlist is not None else None,
     }

@@ -567,6 +567,7 @@ def run_eval_stage(
     seed_stage: str = "first_seed",
     allow_messidor2_final_once: bool = False,
     use_stub: bool = False,
+    ablation_allowlist: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Run Stage 04 evaluation/certification for `seed_stage` (`first_seed` = seed 42 only) or single `(ablation, seed)`."""
     if allow_messidor2_final_once:
@@ -575,15 +576,17 @@ def run_eval_stage(
         out = run_certification_from_npz(npz_path, paths.results, cfg, allow_messidor2_final_once=True)
         return {"npz": str(npz_path), "outputs": {k: str(v) for k, v in out.items()}}
 
-    all_jobs = build_ablation_jobs(cfg, seed_stage="all")
+    all_jobs = build_ablation_jobs(cfg, seed_stage="all", ablation_allowlist=ablation_allowlist)
     results_dir = Path(paths.results)
     if target_ablation != "all" and run_action == "continue_run":
+        if ablation_allowlist is not None and target_ablation not in set(ablation_allowlist):
+            raise ValueError(f"target_ablation={target_ablation!r} is excluded by ablation_allowlist={list(ablation_allowlist)}")
         jobs = [{"id": f"eval_{target_ablation}_s{target_seed}", "ablation": target_ablation, "seed": int(target_seed)}]
     else:
         effective_stage = seed_stage if seed_stage in ("first_seed", "all") else "first_seed"
         jobs = [
             {"id": f"eval_{j['ablation']}_s{j['seed']}", "ablation": j["ablation"], "seed": int(j["seed"])}
-            for j in build_ablation_jobs(cfg, seed_stage=effective_stage)
+            for j in build_ablation_jobs(cfg, seed_stage=effective_stage, ablation_allowlist=ablation_allowlist)
         ]
 
     if run_action == "status":
