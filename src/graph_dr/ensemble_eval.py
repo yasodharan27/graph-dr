@@ -15,9 +15,22 @@ from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 
-from graph_dr.certification.ltt_gate import ScoreScaler, apply_gate, select_threshold, threshold_grid, validity_check
+from graph_dr.certification.label_shift import adapt_mapls, mapls_label_shift
+from graph_dr.certification.ltt_gate import (
+    ScoreScaler,
+    apply_gate,
+    calibrate_mapls_weighted_ltt,
+    select_threshold,
+    threshold_grid,
+    validity_check,
+)
 from graph_dr.certification.mondrian import evaluate_marginal_vs_mondrian, filter_allowed_quality_tiers, make_subgroup_keys
-from graph_dr.certification.ordinal_cp import conformal_quantile, evaluate_ocp, ocp_nonconformity_scores
+from graph_dr.certification.ordinal_cp import (
+    conformal_quantile,
+    evaluate_label_conditional_ocp,
+    evaluate_ocp,
+    ocp_nonconformity_scores,
+)
 from graph_dr.eval.metrics import compute_dr_metrics
 from graph_dr.fusion_head.corn_head import decode_corn_logits
 from graph_dr.ops.manifests import assert_no_quarantined
@@ -264,6 +277,7 @@ def _compute_dataset_table(
     image_ids: np.ndarray,
     ddr_is_primary: np.ndarray,
     val_cuts: Sequence[float],
+    val_p_src: np.ndarray | None = None,
 ) -> dict[str, dict[str, Any]]:
     raw_preds = decode_probs_raw05(probs)
     ey_preds = apply_ey_thresholds(expected_grade(probs), val_cuts)
@@ -293,7 +307,19 @@ def _compute_dataset_table(
             "delta_auroc_vs_jcrop": round(float(m_raw["mean_auroc"]) - ref["mean_auroc"], 4) if "mean_auroc" in ref and m_raw["mean_auroc"] is not None else None,
             "delta_ece_vs_jcrop": round(float(m_raw["ece"]) - ref["ece"], 4) if "ece" in ref and m_raw["ece"] is not None else None,
         }
-        table[name] = {"n": int(m.sum()), "qwk_val_ey_opt": q_ey, **m_raw, **deltas}
+        mapls_fields: dict[str, Any] = {}
+        if val_p_src is not None and name in ("ddr_primary", "ddr_broader", "idrid_primary_n100", "idrid_all_n103"):
+            q_post, q_hat, _ = adapt_mapls(probs[m], val_p_src, tau=200.0, pi0=None)
+            pred_mapls = np.clip(np.rint(expected_grade(q_post)), 0, 4).astype(np.int64)
+            m_mapls = _round_metrics(compute_dr_metrics(q_post, grades[m], pred_mapls))
+            mapls_fields = {
+                "mapls_tau200_qwk": m_mapls["qwk"],
+                "mapls_tau200_ece": m_mapls["ece"],
+                "mapls_tau200_mean_auroc": m_mapls["mean_auroc"],
+                "delta_mapls_qwk_vs_jcrop": round(float(m_mapls["qwk"]) - ref["qwk"], 4) if "qwk" in ref and m_mapls["qwk"] is not None else None,
+                "mapls_tau200_q_hat": [round(float(x), 4) for x in q_hat],
+            }
+        table[name] = {"n": int(m.sum()), "qwk_val_ey_opt": q_ey, **m_raw, **deltas, **mapls_fields}
     return table
 
 
@@ -305,7 +331,7 @@ def _run_ocp_audit(
     test_mask: np.ndarray,
     target_cov: float = 0.90,
 ) -> dict[str, Any]:
-    """Audit raw vs temperature-scaled OCP set size & coverage (plus score distribution quartiles)."""
+    """Audit raw, temperature-scaled, and label-conditional OCP set size & coverage."""
     alpha = round(1.0 - target_cov, 6)
     cal_sc_raw = ocp_nonconformity_scores(probs_raw[cal_mask], grades[cal_mask])
     q_raw = conformal_quantile(cal_sc_raw, alpha)
@@ -317,6 +343,15 @@ def _run_ocp_audit(
     q_ts = conformal_quantile(cal_sc_ts, alpha)
     res_ts = evaluate_ocp(probs_ts[test_mask], grades[test_mask], q_ts)
 
+    lc_base = evaluate_label_conditional_ocp(
+        probs_raw[cal_mask], grades[cal_mask], probs_raw[test_mask], grades[test_mask],
+        alpha=alpha, variant="label_cond_baseline",
+    )
+    lc_rps = evaluate_label_conditional_ocp(
+        probs_raw[cal_mask], grades[cal_mask], probs_raw[test_mask], grades[test_mask],
+        alpha=alpha, variant="label_cond_rps",
+    )
+
     test_sc_raw = ocp_nonconformity_scores(probs_raw[test_mask], grades[test_mask])
     return {
         "target_coverage": target_cov,
@@ -325,6 +360,8 @@ def _run_ocp_audit(
         "test_score_p85_p90_p95": [round(float(x), 4) for x in np.quantile(test_sc_raw, [0.85, 0.90, 0.95])],
         "raw_probs_ocp": {k: round(float(v), 4) for k, v in res_raw.items()},
         "temp_scaled_ocp": {k: round(float(v), 4) for k, v in res_ts.items()},
+        "label_cond_baseline": {k: (None if np.isnan(v) else round(float(v), 4)) for k, v in lc_base.items()},
+        "label_cond_rps": {k: (None if np.isnan(v) else round(float(v), 4)) for k, v in lc_rps.items()},
     }
 
 
@@ -398,6 +435,46 @@ def _run_three_regime_certification(
                         })
     regime_a["ocp_audit_090"] = _run_ocp_audit(probs, logits, grades, val_mask, ext_mask, target_cov=0.90)
 
+    # Shift-aware Certification: MAPLS (tau=200, pi_0=p_src) Weighted LTT (alpha=0.05 & 0.10) + Label-Conditional OCP@90
+    p_src = np.clip(probs[val_mask].mean(axis=0), 1e-6, 1.0)
+    p_src /= p_src.sum()
+    ext_targets: dict[str, np.ndarray] = {"external_all": ext_mask}
+    if (datasets == "ddr").any():
+        ext_targets["ddr"] = datasets == "ddr"
+    if (datasets == "idrid").any():
+        ext_targets["idrid"] = datasets == "idrid"
+
+    mapls_ltt_rows: list[dict[str, Any]] = []
+    ocp_lc_by_target: dict[str, Any] = {}
+    for t_key, tm in ext_targets.items():
+        if not tm.any():
+            continue
+        ocp_lc_by_target[t_key] = {
+            "label_cond_baseline": evaluate_label_conditional_ocp(probs[val_mask], grades[val_mask], probs[tm], grades[tm], alpha=0.10, variant="label_cond_baseline"),
+            "label_cond_rps": evaluate_label_conditional_ocp(probs[val_mask], grades[val_mask], probs[tm], grades[tm], alpha=0.10, variant="label_cond_rps"),
+        }
+        _, w_hat_t = mapls_label_shift(probs[tm], p_src, tau=200.0, pi0=None)
+        for err_name, err_vec in err_defs.items():
+            for sig_k, sc_vec in (("u_maxprob", feat_dict["u_maxprob"]), ("medgate_probe", probe_scores_by_err[err_name])):
+                sc_obj = ScoreScaler(sc_vec[val_mask])
+                s_cal_t, s_tgt_t = sc_obj(sc_vec[val_mask]), sc_obj(sc_vec[tm])
+                for alpha_w in (0.05, 0.10):
+                    t_w, _, n_eff_w = calibrate_mapls_weighted_ltt(
+                        s_cal_t, err_vec[val_mask], grades[val_mask], w_hat_t, alpha=alpha_w, delta=0.10, grid=grid
+                    )
+                    res_w = apply_gate(s_tgt_t, err_vec[tm], t_w)
+                    mapls_ltt_rows.append({
+                        "target": t_key,
+                        "risk_type": err_name,
+                        "signal": sig_k,
+                        "alpha": alpha_w,
+                        "delta": 0.10,
+                        "n_eff_val": round(n_eff_w, 1),
+                        **{k: (round(float(v), 4) if isinstance(v, float) and not np.isnan(v) else v) for k, v in res_w.items()},
+                    })
+    regime_a["mapls_tau200_weighted_ltt"] = mapls_ltt_rows
+    regime_a["ocp_label_cond_090"] = ocp_lc_by_target
+
     # --- Regime (b): Pooled IID 200-resplit validity check ---
     regime_b: dict[str, Any] = {"ltt_validity": []}
     for err_name, err_vec in err_defs.items():
@@ -467,70 +544,154 @@ def evaluate_ensemble_and_certify(
     seeds: Sequence[int] = (42, 123, 2026),
     suffixes: Sequence[str] = ("eval", "tta4"),
 ) -> dict[str, Path]:
-    """Run 3-seed ensemble (`C1_ens3`, `C3_ens3`) + `C1_C3_ens6_50_50` evaluation & 3-regime certification."""
+    """Run 3-seed ensemble (`C1_ens3`, `C3_ens3`, `C5_ens3`/`C5_s42`) + blends + shift-aware certification."""
     res_dir = Path(results_dir)
     diag_dir = res_dir / "diagnostics"
     diag_dir.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
 
     all_reports: dict[str, Any] = {"timestamp": ts, "jcrop_benchmarks": JCROP_BENCHMARKS, "views": {}}
-    md_lines = [f"# Multi-Seed Ensemble & Certification Report", f"Generated: {ts} UTC", ""]
+    md_lines = ["# Multi-Seed Ensemble & Shift-Aware Certification Report", f"Generated: {ts} UTC", ""]
+
+    def _find_available(ab_name: str, suffix: str) -> tuple[list[Path], list[int]]:
+        found_p, found_s = [], []
+        for sd in seeds:
+            p = res_dir / f"{ab_name}_seed{sd}_{suffix}.npz"
+            if p.exists():
+                found_p.append(p)
+                found_s.append(int(sd))
+        return found_p, found_s
+
+    def _stack_group(grp: list[dict[str, np.ndarray]]) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        probs_m = np.stack([d["probs"] for d in grp], axis=0)
+        logits_m = np.stack([d["logits"] for d in grp], axis=0)
+        embs_m = np.stack([d["embeddings"] for d in grp], axis=0) if all("embeddings" in d for d in grp) else None
+        return probs_m, logits_m, embs_m
 
     for suffix in suffixes:
-        ab_paths = {
-            ab: [res_dir / f"{ab}_seed{sd}_{suffix}.npz" for sd in seeds]
-            for ab in ablations
-        }
-        if not all(all(p.exists() for p in plist) for plist in ab_paths.values()):
-            print(f"[ensemble] Skipping suffix={suffix!r} (missing member .npz files)", flush=True)
+        # Check which individual ablations have full-seed results, plus optional partial/full C5
+        full_groups: dict[str, list[dict[str, np.ndarray]]] = {}
+        ref_candidate: dict[str, np.ndarray] | None = None
+        for ab in dict.fromkeys([*ablations, "C1_convnext", "C3_convnext_gat"]):
+            plist, slist = _find_available(ab, suffix)
+            if len(plist) == len(seeds) and plist:
+                grp = load_aligned_npz_group(plist)
+                full_groups[ab] = grp
+                if ref_candidate is None:
+                    ref_candidate = grp[0]
+
+        c5_ab = "C5_dinov2_coupled_gat"
+        c5_paths, c5_seeds = _find_available(c5_ab, suffix)
+        c5_grp: list[dict[str, np.ndarray]] | None = None
+        if c5_paths:
+            c5_grp = load_aligned_npz_group(c5_paths)
+            if ref_candidate is None:
+                ref_candidate = c5_grp[0]
+
+        if ref_candidate is None:
+            print(f"[ensemble] Skipping suffix={suffix!r} (no complete ablation or C5 .npz files)", flush=True)
             continue
 
-        aligned_by_ab = {ab: load_aligned_npz_group(plist) for ab, plist in ab_paths.items()}
-        first_ab = next(iter(aligned_by_ab))
-        ref = aligned_by_ab[first_ab][0]
-        image_ids = ref["image_ids"].astype(str)
-        grades = ref["grades"].astype(np.int64)
-        tiers = ref["quality_tiers"].astype(str)
-        datasets = ref["datasets"].astype(str)
-        splits = ref["splits"].astype(str)
-        ddr_is_primary = ref["ddr_is_primary"].astype(bool) if "ddr_is_primary" in ref else np.ones(len(grades), dtype=bool)
-        camera_family = ref["camera_family"].astype(str) if "camera_family" in ref else np.array(["unknown"] * len(grades))
+        # Ensure cross-architecture alignment against first reference image_ids
+        base_ids = ref_candidate["image_ids"].astype(str)
+
+        def _align_to_base(grp: list[dict[str, np.ndarray]]) -> list[dict[str, np.ndarray]]:
+            aligned = []
+            for d in grp:
+                ids = d["image_ids"].astype(str)
+                if not np.array_equal(base_ids, ids):
+                    idx_map = {iid: i for i, iid in enumerate(ids)}
+                    order = np.array([idx_map[iid] for iid in base_ids], dtype=np.int64)
+                    d = {k: (v[order] if isinstance(v, np.ndarray) and v.shape[0] == len(ids) else v) for k, v in d.items()}
+                aligned.append(d)
+            return aligned
+
+        for k in list(full_groups.keys()):
+            full_groups[k] = _align_to_base(full_groups[k])
+        if c5_grp is not None:
+            c5_grp = _align_to_base(c5_grp)
+
+        image_ids = ref_candidate["image_ids"].astype(str)
+        grades = ref_candidate["grades"].astype(np.int64)
+        tiers = ref_candidate["quality_tiers"].astype(str)
+        datasets = ref_candidate["datasets"].astype(str)
+        splits = ref_candidate["splits"].astype(str)
+        ddr_is_primary = ref_candidate["ddr_is_primary"].astype(bool) if "ddr_is_primary" in ref_candidate else np.ones(len(grades), dtype=bool)
+        camera_family = ref_candidate["camera_family"].astype(str) if "camera_family" in ref_candidate else np.array(["unknown"] * len(grades))
         val_mask = splits == "val"
         if not val_mask.any():
             val_mask = (datasets == "aptos2019") | (datasets == "eyepacs")
 
-        def _stack_ab(ab_name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-            grp = aligned_by_ab[ab_name]
-            probs_m = np.stack([d["probs"] for d in grp], axis=0)
-            logits_m = np.stack([d["logits"] for d in grp], axis=0)
-            embs_m = np.stack([d["embeddings"] for d in grp], axis=0) if all("embeddings" in d for d in grp) else None
-            return probs_m, logits_m, embs_m
+        # (name, m_probs, m_logits, m_embs, override_p_mean, override_l_mean)
+        ens_specs: list[tuple[str, np.ndarray, np.ndarray, tuple[np.ndarray, ...], np.ndarray | None, np.ndarray | None]] = []
 
-        c1_p, c1_l, c1_e = _stack_ab(ablations[0])
-        c3_p, c3_l, c3_e = _stack_ab(ablations[1])
-
-        ens_specs: list[tuple[str, np.ndarray, np.ndarray, tuple[np.ndarray, ...]]] = [
-            ("C1_ens3", c1_p, c1_l, (c1_e,) if c1_e is not None else ()),
-            ("C3_ens3", c3_p, c3_l, (c3_e,) if c3_e is not None else ()),
-            (
+        stacked: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {
+            ab: _stack_group(grp) for ab, grp in full_groups.items()
+        }
+        if "C1_convnext" in stacked:
+            p, l, e = stacked["C1_convnext"]
+            ens_specs.append(("C1_ens3", p, l, (e,) if e is not None else (), None, None))
+        if "C3_convnext_gat" in stacked:
+            p, l, e = stacked["C3_convnext_gat"]
+            ens_specs.append(("C3_ens3", p, l, (e,) if e is not None else (), None, None))
+        if "C1_convnext" in stacked and "C3_convnext_gat" in stacked:
+            c1_p, c1_l, c1_e = stacked["C1_convnext"]
+            c3_p, c3_l, c3_e = stacked["C3_convnext_gat"]
+            ens_specs.append((
                 "C1_C3_ens6_50_50",
                 np.concatenate([c1_p, c3_p], axis=0),
                 np.concatenate([c1_l, c3_l], axis=0),
                 tuple(e for e in (c1_e, c3_e) if e is not None),
-            ),
-        ]
+                None,
+                None,
+            ))
+
+        if c5_grp is not None:
+            c5_p, c5_l, c5_e = _stack_group(c5_grp)
+            c5_label = f"C5_ens{len(c5_seeds)}" if len(c5_seeds) > 1 else f"C5_s{c5_seeds[0]}"
+            ens_specs.append((c5_label, c5_p, c5_l, (c5_e,) if c5_e is not None else (), None, None))
+            c5_p_mean = c5_p.mean(axis=0)
+            c5_l_mean = c5_l.mean(axis=0)
+            if "C3_convnext_gat" in stacked:
+                c3_p, c3_l, c3_e = stacked["C3_convnext_gat"]
+                ens_specs.append((
+                    "C3_ens3_C5_50_50",
+                    np.concatenate([c3_p, c5_p], axis=0),
+                    np.concatenate([c3_l, c5_l], axis=0),
+                    tuple(e for e in (c3_e, c5_e) if e is not None),
+                    0.5 * c3_p.mean(axis=0) + 0.5 * c5_p_mean,
+                    0.5 * c3_l.mean(axis=0) + 0.5 * c5_l_mean,
+                ))
+            if "C1_convnext" in stacked and "C3_convnext_gat" in stacked:
+                c1_p, c1_l, c1_e = stacked["C1_convnext"]
+                c3_p, c3_l, c3_e = stacked["C3_convnext_gat"]
+                c13_p_mean = 0.5 * c1_p.mean(axis=0) + 0.5 * c3_p.mean(axis=0)
+                c13_l_mean = 0.5 * c1_l.mean(axis=0) + 0.5 * c3_l.mean(axis=0)
+                ens_specs.append((
+                    "C1_C3_ens6_C5_50_50",
+                    np.concatenate([c1_p, c3_p, c5_p], axis=0),
+                    np.concatenate([c1_l, c3_l, c5_l], axis=0),
+                    tuple(e for e in (c1_e, c3_e, c5_e) if e is not None),
+                    0.5 * c13_p_mean + 0.5 * c5_p_mean,
+                    0.5 * c13_l_mean + 0.5 * c5_l_mean,
+                ))
+
+        if not ens_specs:
+            continue
 
         view_report: dict[str, Any] = {"models": {}}
         md_lines.append(f"## View Mode: `{suffix}`")
-        md_lines.append("| Ensemble | Dataset | N | Raw 0.5 QWK (Δ J-crop) | Val-Opt E[y] QWK (Δ J-crop) | MeanAUROC (Δ) | ECE (Δ) |")
-        md_lines.append("|---|---|---:|---:|---:|---:|---:|")
+        md_lines.append("| Ensemble | Dataset | N | Raw 0.5 QWK (Δ) | Val-Opt E[y] (Δ) | MAPLS τ=200 QWK (Δ) | MeanAUROC (Δ) | ECE (Δ) |")
+        md_lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
 
-        for ens_name, m_probs, m_logits, m_embs in ens_specs:
-            p_mean = m_probs.mean(axis=0)
+        for ens_name, m_probs, m_logits, m_embs, ov_p, ov_l in ens_specs:
+            p_mean = ov_p.copy() if ov_p is not None else m_probs.mean(axis=0)
             p_mean = p_mean / np.clip(p_mean.sum(axis=1, keepdims=True), 1e-9, None)
-            l_mean = m_logits.mean(axis=0)
+            l_mean = ov_l.copy() if ov_l is not None else m_logits.mean(axis=0)
             preds_raw = decode_probs_raw05(p_mean)
             val_cuts = fit_ey_thresholds_qwk(expected_grade(p_mean)[val_mask], grades[val_mask])
+            val_p_src = np.clip(p_mean[val_mask].mean(axis=0), 1e-6, 1.0)
+            val_p_src = val_p_src / val_p_src.sum()
 
             # Save ensemble .npz
             ens_npz = res_dir / f"{ens_name}_{suffix}.npz"
@@ -548,7 +709,7 @@ def evaluate_ensemble_and_certify(
                 camera_family=camera_family,
             )
 
-            ds_tbl = _compute_dataset_table(p_mean, l_mean, grades, datasets, image_ids, ddr_is_primary, val_cuts)
+            ds_tbl = _compute_dataset_table(p_mean, l_mean, grades, datasets, image_ids, ddr_is_primary, val_cuts, val_p_src=val_p_src)
             f_dict, f_mat, _ = compute_ensemble_uncertainty_features(m_probs, m_logits, m_embs)
             cert_res = _run_three_regime_certification(
                 ens_name, p_mean, l_mean, grades, tiers, datasets, splits, camera_family, f_dict, f_mat, cfg
@@ -563,27 +724,36 @@ def evaluate_ensemble_and_certify(
             for ds_k, dv in ds_tbl.items():
                 dq_raw = f"{dv['delta_qwk_raw05_vs_jcrop']:+.4f}" if dv["delta_qwk_raw05_vs_jcrop"] is not None else "—"
                 dq_ey = f"{dv['delta_qwk_val_ey_vs_jcrop']:+.4f}" if dv["delta_qwk_val_ey_vs_jcrop"] is not None else "—"
+                mp_q = f"{dv['mapls_tau200_qwk']} ({dv['delta_mapls_qwk_vs_jcrop']:+.4f})" if "mapls_tau200_qwk" in dv and dv["delta_mapls_qwk_vs_jcrop"] is not None else "—"
                 da = f"{dv['delta_auroc_vs_jcrop']:+.4f}" if dv["delta_auroc_vs_jcrop"] is not None else "—"
                 de = f"{dv['delta_ece_vs_jcrop']:+.4f}" if dv["delta_ece_vs_jcrop"] is not None else "—"
                 md_lines.append(
-                    f"| {ens_name} | {ds_k} | {dv['n']} | {dv['qwk']} ({dq_raw}) | {dv['qwk_val_ey_opt']} ({dq_ey}) | {dv['mean_auroc']} ({da}) | {dv['ece']} ({de}) |"
+                    f"| {ens_name} | {ds_k} | {dv['n']} | {dv['qwk']} ({dq_raw}) | {dv['qwk_val_ey_opt']} ({dq_ey}) | {mp_q} | {dv['mean_auroc']} ({da}) | {dv['ece']} ({de}) |"
                 )
 
         md_lines.append("")
-        md_lines.append(f"### MedGate & 3-Regime Certification (`{suffix}`)")
+        md_lines.append(f"### MedGate, Shift-Aware LTT & OCP Certification (`{suffix}`)")
         for ens_name, m_res in view_report["models"].items():
             c = m_res["certification"]
             mg_ref = c["medgate_detection_auroc"]["referable_error"]
-            ocp_a = c["regime_a_zeroshot_val_to_external"]["ocp_audit_090"]
+            reg_a = c["regime_a_zeroshot_val_to_external"]
+            ocp_a = reg_a["ocp_audit_090"]
+            lc_b = ocp_a["label_cond_baseline"]
+            lc_r = ocp_a["label_cond_rps"]
             md_lines.append(
                 f"- **{ens_name}** | MedGate Referable-Err Test AUROC: probe=`{mg_ref['medgate_probe']['test']}`, "
                 f"maxprob=`{mg_ref['u_maxprob']['test']}`, MI=`{mg_ref['u_mi']['test']}`, E[y]_std=`{mg_ref['u_ey_std']['test']}`"
             )
             md_lines.append(
-                f"  - Regime (a) Val->Ext OCP@90% (T={ocp_a['val_temperature']}): "
-                f"raw cov=`{ocp_a['raw_probs_ocp']['coverage']}` size=`{ocp_a['raw_probs_ocp']['avg_set_size']}` | "
-                f"T-scaled cov=`{ocp_a['temp_scaled_ocp']['coverage']}` size=`{ocp_a['temp_scaled_ocp']['avg_set_size']}`"
+                f"  - Regime (a) Val->Ext OCP@90%: raw cov=`{ocp_a['raw_probs_ocp']['coverage']}` size=`{ocp_a['raw_probs_ocp']['avg_set_size']}` | "
+                f"LabelCond-Base cov=`{lc_b['coverage']}` size=`{lc_b['avg_set_size']}` (worst={lc_b['worst_class_coverage']}) | "
+                f"LabelCond-RPS cov=`{lc_r['coverage']}` size=`{lc_r['avg_set_size']}` (worst={lc_r['worst_class_coverage']})"
             )
+            for wl in reg_a.get("mapls_tau200_weighted_ltt", []):
+                if wl["signal"] == "medgate_probe" and wl["risk_type"] == "referable_error" and wl["target"] in ("ddr", "idrid", "external_all"):
+                    md_lines.append(
+                        f"  - MAPLS(τ=200)-LTT (`{wl['target']}`, α={wl['alpha']:.2f}, medgate): cov=`{wl['coverage']}` risk=`{wl['risk']}` (n_eff={wl['n_eff_val']})"
+                    )
             if "ddr_split_50_50" in c["regime_c_local_ddr_recalibration"]:
                 rc = c["regime_c_local_ddr_recalibration"]["ddr_split_50_50"]
                 ocp_c = rc["ocp_audit_090"]

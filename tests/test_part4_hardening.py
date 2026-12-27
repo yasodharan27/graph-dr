@@ -673,7 +673,8 @@ def test_stage04_v2_seed42_only_ext_cache_and_certification(tmp_path):
     torch.save({iid: g_tr for iid in df_m["image_id"]}, Path(paths.graph_cache) / "graphs_chunk_0000.pt")
 
     # Save seed-42 best.pt ONLY for C1..C4 (no seeds 123/2026)
-    for ab in cfg["experiments"]["ablations"]:
+    c14_abs = ["C1_convnext", "C2_convnext_phaseat", "C3_convnext_gat", "C4_convnext_full"]
+    for ab in c14_abs:
         m = build_model_from_config(cfg, ab, use_stub=True)
         ckpt_p = Path(paths.checkpoints) / ab / "seed_42" / "best.pt"
         ckpt_p.parent.mkdir(parents=True, exist_ok=True)
@@ -682,7 +683,7 @@ def test_stage04_v2_seed42_only_ext_cache_and_certification(tmp_path):
     # Run Stage 04 for seed 42 ONLY across all C1..C4
     state = run_stage_with_logging(
         "04_certify_eval",
-        lambda: run_eval_stage(cfg, paths, run_action="continue_run", target_ablation="all", target_seed=42, seed_stage="first_seed", use_stub=True),
+        lambda: run_eval_stage(cfg, paths, run_action="continue_run", target_ablation="all", target_seed=42, seed_stage="first_seed", ablation_allowlist=c14_abs, use_stub=True),
         paths,
     )
     assert state["done_count"] == 4 and state["total_jobs"] == 12

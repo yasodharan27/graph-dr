@@ -19,6 +19,7 @@ from torch.utils.data import DataLoader
 from graph_dr.certification.ltt_gate import ScoreScaler, apply_gate, select_threshold, threshold_grid, validity_check
 from graph_dr.certification.mondrian import evaluate_marginal_vs_mondrian, filter_allowed_quality_tiers, make_subgroup_keys
 from graph_dr.certification.ordinal_cp import conformal_quantile, evaluate_ocp, mondrian_ocp, ocp_nonconformity_scores
+from graph_dr.data.transforms import transform_graph_coords_tensor
 from graph_dr.ensemble_eval import decode_probs_raw05, evaluate_ensemble_and_certify
 from graph_dr.eval.metrics import compute_dr_metrics
 from graph_dr.eval.stats import paired_bootstrap_ci
@@ -28,6 +29,7 @@ from graph_dr.ops.colab_runner import GraphDRPaths, get_paths, load_configs, run
 from graph_dr.ops.manifests import QuarantineViolationError, assert_no_quarantined, load_manifest
 from graph_dr.train import (
     GraphDRDataset,
+    _resolve_ablation_cfg,
     build_ablation_jobs,
     build_model_from_config,
     collate_graph_dr_batch,
@@ -140,7 +142,7 @@ def infer_and_save_npz(
         raise FileNotFoundError(f"Missing best checkpoint: {ckpt_path}")
 
     exp = cfg["experiments"]
-    ab_cfg = exp["ablations"][ablation]
+    ab_cfg, sem_cfg, tr_cfg = _resolve_ablation_cfg(cfg, ablation)
     if ab_cfg["use_graph"] and graph_lookup is None:
         local_g_dir = str(Path(paths.local_root) / "local_graphs")
         graph_lookup = load_graph_lookup(paths.graph_cache, local_graph_dir=local_g_dir)
@@ -186,8 +188,9 @@ def infer_and_save_npz(
     if allow_messidor2_final_once and "adjudicated_gradable" in df.columns:
         df = df[df["adjudicated_gradable"] != 0].reset_index(drop=True)
 
-    img_size = int(exp["semantic_stream"].get("img_size", 224))
+    img_size = int(sem_cfg.get("img_size", 224))
     use_images = bool(ab_cfg["use_semantic"])
+    sync_coords = bool(getattr(model, "uses_spatial_coords", False) or ab_cfg.get("uses_spatial_coords", False))
     owns_reader = False
     if use_images and shard_reader is None:
         shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2)
@@ -218,13 +221,14 @@ def infer_and_save_npz(
     nw = 0 if len(df) < 256 else min(2, int(exp["training"].get("num_workers", 2)))
     loader = DataLoader(
         ds,
-        batch_size=int(exp["training"]["batch_size"]),
+        batch_size=int(tr_cfg["batch_size"]),
         shuffle=False,
         num_workers=nw,
         collate_fn=collate_graph_dr_batch,
     )
 
     n_views = 4 if (int(tta_views) == 4 and use_images) else 1
+    tta_specs = [(False, False), (True, False), (False, True), (True, True)] if n_views == 4 else [(False, False)]
     logits_list, probs_list, emb_list = [], [], []
     n_batches = max(1, len(loader))
     for b_idx, batch in enumerate(loader):
@@ -234,17 +238,22 @@ def infer_and_save_npz(
         gea = batch["graph_edge_attr"].to(device, non_blocking=True)
         gb = batch["graph_batch"].to(device, non_blocking=True)
 
-        if n_views == 4 and imgs is not None:
-            views = [imgs, torch.flip(imgs, dims=[3]), torch.flip(imgs, dims=[2]), torch.flip(imgs, dims=[2, 3])]
-        else:
-            views = [imgs]
-
         v_lg, v_pr, v_em = [], [], []
-        for v_img in views:
+        for do_hf, do_vf in tta_specs:
+            if imgs is not None and (do_hf or do_vf):
+                v_img = imgs
+                if do_hf:
+                    v_img = torch.flip(v_img, dims=[3])
+                if do_vf:
+                    v_img = torch.flip(v_img, dims=[2])
+                v_gx = transform_graph_coords_tensor(gx, hflip=do_hf, vflip=do_vf) if sync_coords else gx
+            else:
+                v_img = imgs
+                v_gx = gx
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                 out = model.forward_with_features(
                     images=v_img,
-                    graph_x=gx,
+                    graph_x=v_gx,
                     graph_edge_index=gei,
                     graph_edge_attr=gea,
                     graph_batch=gb,
@@ -727,7 +736,7 @@ def run_eval_stage(
     if run_ensemble:
         active_abs = list(dict.fromkeys(j["ablation"] for j in all_jobs))
         active_seeds = [int(s) for s in exp["seeds"]]
-        if len(active_abs) >= 2:
+        if len(active_abs) >= 2 or "C5_dinov2_coupled_gat" in active_abs:
             ens_res = evaluate_ensemble_and_certify(
                 results_dir,
                 cfg,

@@ -92,6 +92,65 @@ def select_threshold(
     return chosen
 
 
+def select_weighted_ltt_threshold(
+    cal_scores: np.ndarray,
+    cal_err: np.ndarray,
+    cal_weights: np.ndarray,
+    alpha: float,
+    delta: float,
+    grid: np.ndarray | None = None,
+) -> tuple[float | None, float]:
+    """Importance-weighted fixed-sequence LTT using Kish effective sample size `n_eff`.
+
+    Returns `(threshold, n_eff_at_chosen)`.
+    """
+    if grid is None:
+        grid = threshold_grid()
+    s = np.asarray(cal_scores, dtype=np.float64)
+    e = np.asarray(cal_err, dtype=np.float64)
+    w = np.asarray(cal_weights, dtype=np.float64)
+
+    chosen: float | None = None
+    chosen_neff = 0.0
+    for t in grid:
+        a = s <= t
+        if not a.any():
+            continue
+        wa = w[a]
+        sum_w = float(wa.sum())
+        sum_w2 = float((wa ** 2).sum())
+        if sum_w <= 0.0 or sum_w2 <= 0.0:
+            continue
+        neff_exact = (sum_w ** 2) / sum_w2
+        n_eff = max(1, int(round(neff_exact)))
+        r_w = float((wa * e[a]).sum() / sum_w)
+        k_eff = min(n_eff, int(round(r_w * n_eff)))
+        p_val = float(binom.cdf(k_eff, n_eff, alpha))
+        if p_val > delta:
+            break
+        chosen = float(t)
+        chosen_neff = float(neff_exact)
+    return chosen, chosen_neff
+
+
+def calibrate_mapls_weighted_ltt(
+    cal_scores: np.ndarray,
+    cal_err: np.ndarray,
+    cal_grades: np.ndarray,
+    w_hat: np.ndarray,
+    alpha: float,
+    delta: float,
+    grid: np.ndarray | None = None,
+    w_clip: tuple[float, float] = (0.05, 25.0),
+) -> tuple[float | None, np.ndarray, float]:
+    """Compute clipped MAPLS importance weights on `cal_grades` and run weighted LTT."""
+    y_c = np.asarray(cal_grades, dtype=np.int64)
+    w_cal = np.clip(np.asarray(w_hat, dtype=np.float64)[y_c], float(w_clip[0]), float(w_clip[1]))
+    t_w, _ = select_weighted_ltt_threshold(cal_scores, cal_err, w_cal, alpha, delta, grid=grid)
+    n_eff_total = float((w_cal.sum() ** 2) / np.clip((w_cal ** 2).sum(), 1e-12, None))
+    return t_w, w_cal, n_eff_total
+
+
 def apply_gate(scores: np.ndarray, err: np.ndarray, threshold: float | None) -> dict[str, float | int | None]:
     """Evaluate coverage and selective risk at a calibrated threshold."""
     s = np.asarray(scores, dtype=float)

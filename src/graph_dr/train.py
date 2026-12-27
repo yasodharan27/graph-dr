@@ -25,6 +25,7 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset, Subset
 
+from graph_dr.data.transforms import augment_rgb_and_graph
 from graph_dr.eval.metrics import compute_dr_metrics
 from graph_dr.frontend.preprocess import ShardFrameReader, retry_io
 from graph_dr.fusion_head.corn_head import (
@@ -48,6 +49,7 @@ from graph_dr.ops.manifests import (
     build_shard_grouped_epoch_indices,
     load_manifest,
 )
+from graph_dr.models.dinov2_coupled_gat import DINOv2CoupledGATModel
 from graph_dr.semantic_stream.convnext_encoder import ConvNeXtSemanticEncoder
 from graph_dr.semantic_stream.phase_at import generate_phase_adversarial, phase_at_loss
 from graph_dr.semantic_stream.retfound_peft import RETFoundLoRAEncoder
@@ -129,16 +131,17 @@ def compute_train_graph_norm_stats(
 
 def _augment_rgb_tensor(img_t: torch.Tensor) -> torch.Tensor:
     """Train-only J-crop style augmentation: random flip, rot90, and mild brightness/contrast."""
-    if torch.rand(()) < 0.5:
-        img_t = torch.flip(img_t, dims=[2])
-    if torch.rand(()) < 0.5:
-        img_t = torch.flip(img_t, dims=[1])
-    k = int(torch.randint(0, 4, ()).item())
-    if k > 0:
-        img_t = torch.rot90(img_t, k=k, dims=[1, 2])
-    contrast = float(0.9 + 0.2 * torch.rand(()).item())
-    brightness = float(-0.05 + 0.10 * torch.rand(()).item())
-    return (img_t * contrast + brightness).clamp(0.0, 1.0)
+    aug_img, _ = augment_rgb_and_graph(img_t, None, sync_graph_coords=False, apply_color_jitter=True)
+    return aug_img
+
+
+def _resolve_ablation_cfg(cfg: dict[str, Any], ablation: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Resolve `(ab_cfg, sem_cfg, tr_cfg)` merging optional per-ablation overrides without mutating C1-C4."""
+    exp = cfg["experiments"]
+    ab_cfg = exp["ablations"][ablation]
+    sem_cfg = {**exp["semantic_stream"], **ab_cfg.get("semantic_overrides", {})}
+    tr_cfg = {**exp["training"], **ab_cfg.get("training_overrides", {})}
+    return ab_cfg, sem_cfg, tr_cfg
 
 
 class GraphDRDataset(Dataset):
@@ -155,6 +158,7 @@ class GraphDRDataset(Dataset):
         pin_shards: bool = False,
         pin_datasets: tuple[str, ...] = (),
         augment: bool = False,
+        sync_graph_coords: bool = False,
     ):
         assert_no_quarantined(df, context="GraphDRDataset")
         self.df = df.reset_index(drop=True)
@@ -166,6 +170,7 @@ class GraphDRDataset(Dataset):
         self.pin_shards = pin_shards
         self.pin_datasets = {d.strip().lower() for d in pin_datasets}
         self.augment = augment
+        self.sync_graph_coords = bool(sync_graph_coords)
 
     def __len__(self) -> int:
         return len(self.df)
@@ -206,10 +211,14 @@ class GraphDRDataset(Dataset):
             else:
                 img_t = torch.zeros((3, self.img_size, self.img_size), dtype=torch.float32)
 
-        if self.use_images and self.augment:
-            img_t = _augment_rgb_tensor(img_t)
-
         g = self.graph_lookup.get(img_id) or dummy_graph(image_id=img_id)
+        if self.use_images and self.augment:
+            img_t, g = augment_rgb_and_graph(
+                img_t,
+                g,
+                sync_graph_coords=self.sync_graph_coords,
+                apply_color_jitter=True,
+            )
         return img_t, g, grade, img_id
 
 
@@ -250,16 +259,37 @@ def collate_graph_dr_batch(items: list[tuple[torch.Tensor, Any, int, str]]) -> d
     }
 
 
-def build_model_from_config(cfg: dict[str, Any], ablation: str, use_stub: bool = False) -> GraphDRModel:
-    """Construct `GraphDRModel` for any ablation A1-A4 from `experiments.yaml`."""
+def build_model_from_config(cfg: dict[str, Any], ablation: str, use_stub: bool = False) -> GraphDRModel | DINOv2CoupledGATModel:
+    """Construct model for any ablation (`A1`-`A4`, `C1`-`C4`, `C5_dinov2_coupled_gat`)."""
     exp = cfg["experiments"]
-    ab_cfg = exp["ablations"][ablation]
-    sem_cfg = exp["semantic_stream"]
+    ab_cfg, sem_cfg, tr_cfg = _resolve_ablation_cfg(cfg, ablation)
     vg_cfg = exp["vessel_graph"]
+
+    arch = str(ab_cfg.get("arch", sem_cfg.get("arch", "retfound_lora"))).lower()
+    if arch == "dinov2_coupled_gat":
+        return DINOv2CoupledGATModel(
+            ablation=ablation,
+            backbone_name=str(sem_cfg.get("backbone", "vit_small_patch14_reg4_dinov2.lvd142m")),
+            pretrained=False if use_stub else bool(sem_cfg.get("pretrained", True)),
+            backbone_img_size=int(sem_cfg.get("backbone_img_size", 518)),
+            lora_r=int(sem_cfg.get("lora_r", 8)),
+            lora_alpha=int(sem_cfg.get("lora_alpha", 16)),
+            lora_dropout=float(sem_cfg.get("lora_dropout", 0.05)),
+            unfreeze_last_blocks=int(sem_cfg.get("unfreeze_last_blocks", 4)),
+            grad_checkpointing=bool(sem_cfg.get("grad_checkpointing", True)),
+            vessel_in_dim=int(vg_cfg["node_in_dim"]),
+            edge_in_dim=int(vg_cfg["edge_in_dim"]),
+            node_hidden_dim=int(sem_cfg.get("node_hidden_dim", 192)),
+            gat_heads=int(sem_cfg.get("gat_heads", 4)),
+            gat_layers=int(sem_cfg.get("gat_layers", 2)),
+            top_k_lesions=int(sem_cfg.get("top_k_lesions", 32)),
+            knn_vessel=int(sem_cfg.get("knn_vessel", 4)),
+            embed_dim=int(sem_cfg.get("embed_dim", 256)),
+            num_thresholds=int(tr_cfg["num_thresholds"]),
+        )
 
     sem_enc = None
     if ab_cfg["use_semantic"]:
-        arch = str(sem_cfg.get("arch", "retfound_lora")).lower()
         if arch == "convnext_tiny":
             sem_enc = ConvNeXtSemanticEncoder(
                 backbone_name=sem_cfg.get("backbone", "convnext_tiny"),
@@ -347,9 +377,8 @@ def train_one_run(
     """Full resumable training run for one `(ablation, seed)` pair."""
     set_seed(seed)
     exp = cfg["experiments"]
-    tr_cfg = exp["training"]
+    ab_cfg, sem_cfg, tr_cfg = _resolve_ablation_cfg(cfg, ablation)
     pat_cfg = exp["phase_at"]
-    ab_cfg = exp["ablations"][ablation]
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
@@ -370,7 +399,8 @@ def train_one_run(
     use_images = bool(ab_cfg["use_semantic"])
     local_g_dir = str(Path(paths.local_root) / "local_graphs")
     graph_lookup = load_graph_lookup(paths.graph_cache, local_graph_dir=local_g_dir) if ab_cfg["use_graph"] else {}
-    img_size = int(exp["semantic_stream"].get("img_size", 224))
+    img_size = int(sem_cfg.get("img_size", 224))
+    sync_coords = bool(ab_cfg.get("uses_spatial_coords", False))
     shard_reader = ShardFrameReader(paths.local_tmp_shards, max_cached_shards=2, on_copy_fn=heartbeat_fn) if use_images else None
 
     pin_train_datasets: tuple[str, ...] = ()
@@ -392,6 +422,7 @@ def train_one_run(
         pin_shards=False,
         pin_datasets=pin_train_datasets,
         augment=bool(tr_cfg.get("augment", False)),
+        sync_graph_coords=sync_coords,
     )
 
     aptos_val_df = val_df[val_df["dataset"].str.lower() == "aptos2019"].reset_index(drop=True)

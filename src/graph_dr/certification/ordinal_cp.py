@@ -122,3 +122,110 @@ def mondrian_ocp(
         q_g = conformal_quantile(scores_cal[m_cal], alpha) if m_cal.any() else 1.0
         out[str(g)] = evaluate_ocp(probs_test[m_test], y_test[m_test], q_g)
     return out
+
+
+def rps_scores_all_classes(probs: np.ndarray) -> np.ndarray:
+    """Compute Ranked Probability Score matrix `(N, K)` for every candidate grade."""
+    p = np.asarray(probs, dtype=np.float64)
+    k_num = p.shape[1]
+    cdf = np.cumsum(p[:, :-1], axis=1)
+    scores = np.zeros((p.shape[0], k_num), dtype=np.float64)
+    cuts = np.arange(k_num - 1)[None, :]
+    for c in range(k_num):
+        ind = (c <= cuts).astype(np.float64)
+        scores[:, c] = np.mean((cdf - ind) ** 2, axis=1)
+    return scores
+
+
+def predict_rps_sets(probs: np.ndarray, q_hat: float) -> tuple[np.ndarray, np.ndarray]:
+    """Contiguous RPS conformal sets `{y : RPS(p, y) <= q_hat}`."""
+    mat = rps_scores_all_classes(probs)
+    n = mat.shape[0]
+    lower = np.zeros(n, dtype=np.int64)
+    upper = np.zeros(n, dtype=np.int64)
+    for i in range(n):
+        idx = np.where(mat[i] <= q_hat + 1e-12)[0]
+        if idx.size == 0:
+            c = int(np.argmin(mat[i]))
+            lower[i], upper[i] = c, c
+        else:
+            lower[i], upper[i] = int(idx.min()), int(idx.max())
+    return lower, upper
+
+
+def baseline_scores_all_classes(probs: np.ndarray) -> np.ndarray:
+    """Baseline `ocp_nonconformity_scores(p, c)` across every candidate grade `c in 0..K-1`."""
+    p = np.asarray(probs, dtype=np.float64)
+    out = np.zeros_like(p)
+    for c in range(p.shape[1]):
+        out[:, c] = ocp_nonconformity_scores(p, np.full(p.shape[0], c, dtype=np.int64))
+    return out
+
+
+def predict_label_conditional_sets(
+    probs_cal: np.ndarray,
+    y_cal: np.ndarray,
+    probs_test: np.ndarray,
+    alpha: float,
+    score_fn=baseline_scores_all_classes,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Label-Conditional (class-wise Mondrian) OCP producing contiguous hulls invariant to label shift."""
+    p_cal = np.asarray(probs_cal, dtype=np.float64)
+    y_cal_arr = np.asarray(y_cal, dtype=np.int64)
+    sc_cal_mat = score_fn(p_cal)
+    sc_cal = sc_cal_mat[np.arange(len(y_cal_arr)), y_cal_arr]
+    q_by_c = np.array([
+        conformal_quantile(sc_cal[y_cal_arr == c], alpha) if (y_cal_arr == c).any() else 1.0
+        for c in range(p_cal.shape[1])
+    ])
+    sc_test_mat = score_fn(probs_test)
+    n = sc_test_mat.shape[0]
+    lower = np.zeros(n, dtype=np.int64)
+    upper = np.zeros(n, dtype=np.int64)
+    for i in range(n):
+        idx = np.where(sc_test_mat[i] <= q_by_c + 1e-12)[0]
+        if idx.size == 0:
+            c = int(np.argmin(sc_test_mat[i]))
+            lower[i], upper[i] = c, c
+        else:
+            lower[i], upper[i] = int(idx.min()), int(idx.max())
+    return lower, upper, float(np.mean(q_by_c))
+
+
+def evaluate_label_conditional_ocp(
+    probs_cal: np.ndarray,
+    y_cal: np.ndarray,
+    probs_test: np.ndarray,
+    y_test: np.ndarray,
+    alpha: float = 0.10,
+    variant: str = "label_cond_baseline",
+) -> dict[str, float]:
+    """Evaluate `label_cond_baseline` or `label_cond_rps` (label-shift-invariant contiguous OCP)."""
+    if variant == "label_cond_baseline":
+        score_fn = baseline_scores_all_classes
+    elif variant == "label_cond_rps":
+        score_fn = rps_scores_all_classes
+    else:
+        raise ValueError(f"Unknown label-conditional OCP variant={variant!r}")
+
+    lower, upper, q_mean = predict_label_conditional_sets(
+        probs_cal, y_cal, probs_test, alpha=alpha, score_fn=score_fn
+    )
+    y_arr = np.asarray(y_test, dtype=np.int64)
+    covered = (y_arr >= lower) & (y_arr <= upper)
+    sizes = upper - lower + 1
+    class_covs = [
+        float(((y_arr[y_arr == c] >= lower[y_arr == c]) & (y_arr[y_arr == c] <= upper[y_arr == c])).mean())
+        for c in range(np.asarray(probs_cal).shape[1])
+        if (y_arr == c).any()
+    ]
+    return {
+        "q_hat": float(q_mean),
+        "coverage": float(covered.mean()),
+        "avg_set_size": float(sizes.mean()),
+        "singleton_rate": float((sizes == 1).mean()),
+        "safe_no_refer_rate": float((upper <= 1).mean()),
+        "refer_urgent_rate": float((lower >= 2).mean()),
+        "uncertain_review_rate": float(((lower <= 1) & (upper >= 2)).mean()),
+        "worst_class_coverage": float(min(class_covs)) if class_covs else float("nan"),
+    }

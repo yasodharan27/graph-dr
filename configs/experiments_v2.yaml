@@ -84,3 +84,35 @@ ablations:
     use_phase_at: true
     use_graph: true
     description: "ConvNeXt-Tiny (512x512) + PhaseAT + Vessel GATv2 + Cross-Modal Fusion + CORN"
+  C5_dinov2_coupled_gat:
+    use_semantic: true
+    use_phase_at: false
+    use_graph: true
+    arch: "dinov2_coupled_gat"
+    uses_spatial_coords: true
+    description: "DINOv2 ViT-S/14 reg4 (518x518) + Inline LoRA + Spatial Vessel Alignment + Top-32 Lesion GATv2 + CORN"
+    semantic_overrides:
+      arch: "dinov2_coupled_gat"
+      backbone: "vit_small_patch14_reg4_dinov2.lvd142m"
+      pretrained: true
+      img_size: 512
+      backbone_img_size: 518
+      grad_checkpointing: true
+      lora_r: 8
+      lora_alpha: 16
+      lora_dropout: 0.05
+      unfreeze_last_blocks: 4
+      top_k_lesions: 32
+      knn_vessel: 4
+      node_hidden_dim: 192
+      gat_heads: 4
+      gat_layers: 2
+      embed_dim: 256
+    training_overrides:
+      batch_size: 8
+      grad_accum_steps: 4
+      lr_backbone: 5.0e-5
+      lr_head_and_graph: 3.0e-4
+      weight_decay: 1.0e-2
+      epochs: 35
+      early_stopping_patience: 8
