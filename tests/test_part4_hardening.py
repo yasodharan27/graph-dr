@@ -816,3 +816,97 @@ def test_ablation_allowlist_and_diag_qwk_gap(tmp_path):
     md_p, json_p, out_dict = run_qwk_gap_diagnostic(res_dir, seed=42, suffix="eval", run_tta=False)
     assert md_p.exists() and json_p.exists()
     assert "Blend_C1_C3_50_50" in out_dict["models"]
+
+
+def test_stage04_ensemble_tta_and_three_regime_certification(tmp_path):
+    from pathlib import Path
+    import cv2
+    import torch
+    from graph_dr.eval_runner import run_eval_stage
+    from graph_dr.graph_stream.vessel_to_graph import make_graph_data
+    from graph_dr.ops.colab_runner import run_stage_with_logging
+    from graph_dr.ops.manifests import save_manifest
+    from graph_dr.train import build_model_from_config
+
+    cfg = load_configs(experiments_config_path="configs/experiments_v2.yaml")
+    cfg["paths"]["paths"]["drive_root"] = str(tmp_path / "GraphDR")
+    cfg["paths"]["paths"]["local_root"] = str(tmp_path / "work")
+    cfg["paths"]["paths"]["local_tmp_shards"] = str(tmp_path / "tmp_shards")
+    cfg["paths"]["paths"]["local_ddr_raw"] = str(tmp_path / "ddr_raw")
+    cfg["calibration"]["ltt"]["n_resplits"] = 10
+    cfg["calibration"]["ordinal_cp"]["n_bootstrap"] = 50
+    cfg["experiments"]["training"]["batch_size"] = 8
+    paths = get_paths(cfg).ensure()
+
+    rows = []
+    for i in range(4):
+        rows.append({"image_id": f"tr_{i}", "dataset": "aptos2019", "split": "train", "source_kind": "raw_file", "raw_path": None, "shard_path": None, "shard_index": -1, "is_preprocessed": False, "grade": i % 5, "quality_tier": "Good", "ddr_is_primary": True, "camera_family": "topcon"})
+    for i in range(25):
+        rows.append({"image_id": f"apv_{i}", "dataset": "aptos2019", "split": "val", "source_kind": "raw_file", "raw_path": None, "shard_path": None, "shard_index": -1, "is_preprocessed": False, "grade": i % 5, "quality_tier": "Good" if i % 2 == 0 else "Usable", "ddr_is_primary": True, "camera_family": "unknown"})
+    for i in range(25):
+        rows.append({"image_id": f"epv_{i}", "dataset": "eyepacs", "split": "val", "source_kind": "raw_file", "raw_path": None, "shard_path": None, "shard_index": -1, "is_preprocessed": False, "grade": i % 5, "quality_tier": "Good" if i % 2 == 0 else "Usable", "ddr_is_primary": True, "camera_family": "unknown"})
+    for i in range(70):
+        iid = f"ddr_{i}"
+        cv2.imwrite(str(Path(paths.preprocessed_cache) / f"{iid}.png"), np.full((64, 64, 3), 120, dtype=np.uint8))
+        rows.append({"image_id": iid, "dataset": "ddr", "split": "test", "source_kind": "raw_file", "raw_path": None, "shard_path": None, "shard_index": -1, "is_preprocessed": False, "grade": i % 5, "quality_tier": "Good" if i % 3 != 0 else "Usable", "ddr_is_primary": i < 60, "camera_family": "topcon" if i < 35 else "canon"})
+    for iid in ["idrid_IDRiD_001", "idrid_IDRiD_002", "idrid_IDRiD_088", "idrid_IDRiD_089", "idrid_IDRiD_091"]:
+        cv2.imwrite(str(Path(paths.preprocessed_cache) / f"{iid}.png"), np.full((64, 64, 3), 140, dtype=np.uint8))
+        rows.append({"image_id": iid, "dataset": "idrid", "split": "test", "source_kind": "raw_file", "raw_path": None, "shard_path": None, "shard_index": -1, "is_preprocessed": False, "grade": 2, "quality_tier": "Good", "ddr_is_primary": True, "camera_family": "kowa"})
+
+    df_m = pd.DataFrame(rows)
+    save_manifest(df_m, paths.master_manifest_path)
+
+    g_tr = make_graph_data(
+        x=torch.tensor([[10.0, 20.0, 3.0, 4.0, 0.8, 1.0], [14.0, 24.0, 1.0, 2.0, 0.9, 0.0]]),
+        edge_index=torch.tensor([[0, 1], [1, 0]], dtype=torch.long),
+        edge_attr=torch.tensor([[5.0, 10.0, 2.0, 3.0, 0.8], [5.0, 10.0, 2.0, 3.0, 0.8]]),
+    )
+    torch.save({iid: g_tr for iid in df_m["image_id"]}, Path(paths.graph_cache) / "graphs_chunk_0000.pt")
+
+    allow = ["C1_convnext", "C3_convnext_gat"]
+    for ab in allow:
+        for sd in (42, 123, 2026):
+            m = build_model_from_config(cfg, ab, use_stub=True)
+            ckpt_p = Path(paths.checkpoints) / ab / f"seed_{sd}" / "best.pt"
+            ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"epoch": 0, "model": m.state_dict(), "best_qwk": 0.5}, ckpt_p)
+
+    state = run_stage_with_logging(
+        "04_certify_eval",
+        lambda: run_eval_stage(
+            cfg,
+            paths,
+            run_action="continue_run",
+            target_ablation="all",
+            seed_stage="all",
+            allow_messidor2_final_once=False,
+            use_stub=True,
+            ablation_allowlist=allow,
+            run_tta=True,
+            run_ensemble=True,
+        ),
+        paths,
+    )
+    assert state["done_count"] == 6 and state["total_jobs"] == 6
+    assert state["_stage_status"] == "passed"
+
+    res_dir = Path(paths.results)
+    for ens_name in ("C1_ens3", "C3_ens3", "C1_C3_ens6_50_50"):
+        assert (res_dir / f"{ens_name}_eval.npz").exists()
+        assert (res_dir / f"{ens_name}_tta4.npz").exists()
+
+    ens_jsons = sorted((res_dir / "diagnostics").glob("ensemble_report_*.json"))
+    assert len(ens_jsons) == 1
+    rep = json.loads(ens_jsons[0].read_text(encoding="utf-8"))
+    assert "eval" in rep["views"] and "tta4" in rep["views"]
+    c13_eval = rep["views"]["eval"]["models"]["C1_C3_ens6_50_50"]
+    assert "ddr_primary" in c13_eval["datasets"] and "idrid_primary_n100" in c13_eval["datasets"]
+    assert "delta_qwk_val_ey_vs_jcrop" in c13_eval["datasets"]["ddr_primary"]
+    cert = c13_eval["certification"]
+    assert "u_mi" in cert["medgate_detection_auroc"]["referable_error"]
+    assert "medgate_probe" in cert["medgate_detection_auroc"]["referable_error"]
+    assert "u_emb_var" in cert["medgate_detection_auroc"]["referable_error"]
+    assert "regime_a_zeroshot_val_to_external" in cert
+    assert "regime_b_pooled_iid_validity" in cert
+    assert "ddr_split_50_50" in cert["regime_c_local_ddr_recalibration"]
+    assert "temp_scaled_ocp" in cert["regime_a_zeroshot_val_to_external"]["ocp_audit_090"]

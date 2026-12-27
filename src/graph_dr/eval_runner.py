@@ -19,6 +19,7 @@ from torch.utils.data import DataLoader
 from graph_dr.certification.ltt_gate import ScoreScaler, apply_gate, select_threshold, threshold_grid, validity_check
 from graph_dr.certification.mondrian import evaluate_marginal_vs_mondrian, filter_allowed_quality_tiers, make_subgroup_keys
 from graph_dr.certification.ordinal_cp import conformal_quantile, evaluate_ocp, mondrian_ocp, ocp_nonconformity_scores
+from graph_dr.ensemble_eval import decode_probs_raw05, evaluate_ensemble_and_certify
 from graph_dr.eval.metrics import compute_dr_metrics
 from graph_dr.eval.stats import paired_bootstrap_ci
 from graph_dr.frontend.preprocess import ShardFrameReader, extract_ddr_tar, preprocess_file, retry_io
@@ -127,8 +128,9 @@ def infer_and_save_npz(
     graph_lookup: dict[str, Any] | None = None,
     shard_reader: ShardFrameReader | None = None,
     graph_norm_stats: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    tta_views: int = 1,
 ) -> Path:
-    """Run frozen inference on val/external sets and save logits/probs/embeddings to `GraphDR/results/`."""
+    """Run frozen inference (`tta_views` 1 or 4) on val/external sets and save logits/probs/embeddings to `GraphDR/results/`."""
     t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
@@ -200,6 +202,9 @@ def infer_and_save_npz(
             ddr_tar_path=paths.ddr_tar_path,
             local_ddr_raw=paths.local_ddr_raw,
         )
+        if shard_reader is not None and "source_kind" in df.columns and "shard_path" in df.columns:
+            for sp in sorted(df[df["source_kind"].astype(str) == "crop_npy_shard"]["shard_path"].dropna().unique()):
+                shard_reader._get_shard_array(str(sp), pin=True)
 
     ds = GraphDRDataset(
         df,
@@ -219,28 +224,54 @@ def infer_and_save_npz(
         collate_fn=collate_graph_dr_batch,
     )
 
-    logits_list, emb_list = [], []
+    n_views = 4 if (int(tta_views) == 4 and use_images) else 1
+    logits_list, probs_list, emb_list = [], [], []
     n_batches = max(1, len(loader))
     for b_idx, batch in enumerate(loader):
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-            out = model.forward_with_features(
-                images=batch["images"].to(device, non_blocking=True) if batch["images"] is not None else None,
-                graph_x=batch["graph_x"].to(device, non_blocking=True),
-                graph_edge_index=batch["graph_edge_index"].to(device, non_blocking=True),
-                graph_edge_attr=batch["graph_edge_attr"].to(device, non_blocking=True),
-                graph_batch=batch["graph_batch"].to(device, non_blocking=True),
-            )
-        logits_list.append(out["logits"].float().cpu().numpy())
-        emb_list.append(out["embedding"].float().cpu().numpy())
+        imgs = batch["images"].to(device, non_blocking=True) if batch["images"] is not None else None
+        gx = batch["graph_x"].to(device, non_blocking=True)
+        gei = batch["graph_edge_index"].to(device, non_blocking=True)
+        gea = batch["graph_edge_attr"].to(device, non_blocking=True)
+        gb = batch["graph_batch"].to(device, non_blocking=True)
+
+        if n_views == 4 and imgs is not None:
+            views = [imgs, torch.flip(imgs, dims=[3]), torch.flip(imgs, dims=[2]), torch.flip(imgs, dims=[2, 3])]
+        else:
+            views = [imgs]
+
+        v_lg, v_pr, v_em = [], [], []
+        for v_img in views:
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                out = model.forward_with_features(
+                    images=v_img,
+                    graph_x=gx,
+                    graph_edge_index=gei,
+                    graph_edge_attr=gea,
+                    graph_batch=gb,
+                )
+            lg_np = out["logits"].float().cpu().numpy()
+            pr_np, _ = decode_corn_logits(lg_np)
+            v_lg.append(lg_np)
+            v_pr.append(pr_np)
+            v_em.append(out["embedding"].float().cpu().numpy())
+
+        logits_list.append(np.mean(v_lg, axis=0))
+        probs_list.append(np.mean(v_pr, axis=0))
+        emb_list.append(np.mean(v_em, axis=0))
         if (b_idx + 1) % 250 == 0 or (b_idx + 1) == n_batches:
-            print(f"[eval_runner] {ablation} seed={seed}: batch {b_idx+1}/{n_batches}", flush=True)
+            print(f"[eval_runner] {ablation} seed={seed} (tta={n_views}): batch {b_idx+1}/{n_batches}", flush=True)
 
     if owns_reader and shard_reader is not None:
         shard_reader.close()
 
     logits = np.concatenate(logits_list, axis=0)
     embeddings = np.concatenate(emb_list, axis=0)
-    probs, preds = decode_corn_logits(logits)
+    if n_views == 4:
+        probs = np.concatenate(probs_list, axis=0)
+        probs = probs / np.clip(probs.sum(axis=1, keepdims=True), 1e-9, None)
+        preds = decode_probs_raw05(probs)
+    else:
+        probs, preds = decode_corn_logits(logits)
 
     ddr_is_primary = (
         df["ddr_is_primary"].fillna(True).astype(bool).to_numpy()
@@ -253,7 +284,10 @@ def infer_and_save_npz(
         else np.array(["unknown"] * len(df))
     )
 
-    suffix = "messidor2_final_once" if allow_messidor2_final_once else "eval"
+    if allow_messidor2_final_once:
+        suffix = "messidor2_final_once_tta4" if n_views == 4 else "messidor2_final_once"
+    else:
+        suffix = "tta4" if n_views == 4 else "eval"
     out_path = Path(paths.results) / f"{ablation}_seed{seed}_{suffix}.npz"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
@@ -547,15 +581,24 @@ def run_certification_from_npz(
     }
 
 
-def _eval_is_done(results_dir: Path, ablation: str, seed: int, suffix: str = "eval") -> bool:
+def _eval_is_done(results_dir: Path, ablation: str, seed: int, suffix: str = "eval", require_tta4: bool = False) -> bool:
     stem = f"{ablation}_seed{seed}_{suffix}"
-    return (
+    ok_base = (
         (results_dir / f"{stem}.npz").exists()
         and (results_dir / f"{stem}_ltt.csv").exists()
         and (results_dir / f"{stem}_mondrian.csv").exists()
         and (results_dir / f"{stem}_ocp.csv").exists()
         and (results_dir / f"{stem}_metrics.csv").exists()
     )
+    if not ok_base:
+        return False
+    if require_tta4:
+        tta_stem = f"{ablation}_seed{seed}_tta4"
+        return (
+            (results_dir / f"{tta_stem}.npz").exists()
+            and (results_dir / f"{tta_stem}_metrics.csv").exists()
+        )
+    return True
 
 
 def run_eval_stage(
@@ -568,8 +611,10 @@ def run_eval_stage(
     allow_messidor2_final_once: bool = False,
     use_stub: bool = False,
     ablation_allowlist: list[str] | tuple[str, ...] | None = None,
+    run_tta: bool = False,
+    run_ensemble: bool = True,
 ) -> dict[str, Any]:
-    """Run Stage 04 evaluation/certification for `seed_stage` (`first_seed` = seed 42 only) or single `(ablation, seed)`."""
+    """Run Stage 04 evaluation/certification (optional 4-view TTA + multi-seed ensemble certification)."""
     if allow_messidor2_final_once:
         ablation = next(iter(cfg["experiments"]["ablations"])) if target_ablation == "all" else target_ablation
         npz_path = infer_and_save_npz(cfg, paths, ablation, target_seed, allow_messidor2_final_once=True, use_stub=use_stub)
@@ -592,9 +637,9 @@ def run_eval_stage(
     if run_action == "status":
         for j in jobs:
             ckpt_ok = (Path(paths.checkpoints) / j["ablation"] / f"seed_{j['seed']}" / "best.pt").exists()
-            done_ok = _eval_is_done(results_dir, j["ablation"], j["seed"])
+            done_ok = _eval_is_done(results_dir, j["ablation"], j["seed"], require_tta4=run_tta)
             print(f"[eval_status] {j['ablation']} seed={j['seed']}: ckpt={ckpt_ok} eval_done={done_ok}")
-        done_jobs = [f"{j['ablation']}/seed_{j['seed']}" for j in all_jobs if _eval_is_done(results_dir, j["ablation"], j["seed"])]
+        done_jobs = [f"{j['ablation']}/seed_{j['seed']}" for j in all_jobs if _eval_is_done(results_dir, j["ablation"], j["seed"], require_tta4=run_tta)]
         return {"_stage_status": "passed" if len(done_jobs) == len(all_jobs) else "running", "done_count": len(done_jobs), "total_jobs": len(all_jobs)}
 
     exp = cfg["experiments"]
@@ -615,21 +660,49 @@ def run_eval_stage(
     try:
         def _worker(job, hb):
             ab, sd = job["ablation"], int(job["seed"])
-            npz_path = infer_and_save_npz(
-                cfg,
-                paths,
-                ab,
-                sd,
-                allow_messidor2_final_once=False,
-                use_stub=use_stub,
-                graph_lookup=shared_graphs,
-                shard_reader=shared_reader,
-                graph_norm_stats=shared_norm,
-            )
+            eval_npz = results_dir / f"{ab}_seed{sd}_eval.npz"
+            if not eval_npz.exists():
+                eval_npz = infer_and_save_npz(
+                    cfg,
+                    paths,
+                    ab,
+                    sd,
+                    allow_messidor2_final_once=False,
+                    use_stub=use_stub,
+                    graph_lookup=shared_graphs,
+                    shard_reader=shared_reader,
+                    graph_norm_stats=shared_norm,
+                    tta_views=1,
+                )
+            else:
+                print(f"[eval_stage] Reusing cached {eval_npz.name}", flush=True)
             hb()
-            out = run_certification_from_npz(npz_path, paths.results, cfg, allow_messidor2_final_once=False)
-            run_outputs.append({"ablation": ab, "seed": sd, "summary_json": str(out["summary_json"])})
+            if not _eval_is_done(results_dir, ab, sd, suffix="eval"):
+                out = run_certification_from_npz(eval_npz, paths.results, cfg, allow_messidor2_final_once=False)
+                run_outputs.append({"ablation": ab, "seed": sd, "summary_json": str(out["summary_json"])})
             hb()
+
+            if run_tta and exp["ablations"][ab]["use_semantic"]:
+                tta_npz = results_dir / f"{ab}_seed{sd}_tta4.npz"
+                if not tta_npz.exists():
+                    tta_npz = infer_and_save_npz(
+                        cfg,
+                        paths,
+                        ab,
+                        sd,
+                        allow_messidor2_final_once=False,
+                        use_stub=use_stub,
+                        graph_lookup=shared_graphs,
+                        shard_reader=shared_reader,
+                        graph_norm_stats=shared_norm,
+                        tta_views=4,
+                    )
+                else:
+                    print(f"[eval_stage] Reusing cached {tta_npz.name}", flush=True)
+                hb()
+                if not _eval_is_done(results_dir, ab, sd, suffix="tta4"):
+                    run_certification_from_npz(tta_npz, paths.results, cfg, allow_messidor2_final_once=False)
+                hb()
 
         stale_min = float(cfg["paths"].get("ops", {}).get("stale_lock_minutes", 15))
         if run_action == "continue_next":
@@ -638,19 +711,32 @@ def run_eval_stage(
                 locks_dir=paths.locks,
                 run_action="continue_next",
                 worker_fn=_worker,
-                is_done_fn=lambda j: _eval_is_done(results_dir, j["ablation"], j["seed"]),
+                is_done_fn=lambda j: _eval_is_done(results_dir, j["ablation"], j["seed"], require_tta4=run_tta),
                 stale_minutes=stale_min,
             )
         else:
             for j in jobs:
-                if _eval_is_done(results_dir, j["ablation"], j["seed"]):
+                if _eval_is_done(results_dir, j["ablation"], j["seed"], require_tta4=run_tta):
                     print(f"[eval_stage] Skipping already certified {j['ablation']} seed={j['seed']}")
                     continue
                 _worker(j, lambda: None)
     finally:
         shared_reader.close()
 
-    # Build combined comparison report across completed seed runs
+    ens_outputs: dict[str, str] = {}
+    if run_ensemble:
+        active_abs = list(dict.fromkeys(j["ablation"] for j in all_jobs))
+        active_seeds = [int(s) for s in exp["seeds"]]
+        if len(active_abs) >= 2:
+            ens_res = evaluate_ensemble_and_certify(
+                results_dir,
+                cfg,
+                ablations=active_abs[:2],
+                seeds=active_seeds,
+                suffixes=("eval", "tta4") if run_tta else ("eval",),
+            )
+            ens_outputs = {k: str(v) for k, v in ens_res.items()}
+
     if run_outputs:
         diag_dir = results_dir / "diagnostics"
         diag_dir.mkdir(parents=True, exist_ok=True)
@@ -666,13 +752,14 @@ def run_eval_stage(
         comp_md.write_text("\n".join(lines), encoding="utf-8")
         print(f"[eval_stage] Saved combined comparison -> {comp_md}", flush=True)
 
-    done_jobs = [f"{j['ablation']}/seed_{j['seed']}" for j in all_jobs if _eval_is_done(results_dir, j["ablation"], j["seed"])]
+    done_jobs = [f"{j['ablation']}/seed_{j['seed']}" for j in all_jobs if _eval_is_done(results_dir, j["ablation"], j["seed"], require_tta4=run_tta)]
     return {
         "_stage_status": "passed" if len(done_jobs) == len(all_jobs) else "running",
         "done_count": len(done_jobs),
         "total_jobs": len(all_jobs),
         "completed_jobs": done_jobs,
         "seed_stage": seed_stage,
+        "ensemble_reports": ens_outputs,
     }
 
 
