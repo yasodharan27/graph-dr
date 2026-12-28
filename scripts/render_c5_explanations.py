@@ -33,6 +33,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from graph_dr.frontend.preprocess import ShardFrameReader, preprocess_array, retry_io
 from graph_dr.fusion_head.corn_head import decode_corn_logits
 from graph_dr.models.dinov2_coupled_gat import DINOv2CoupledGATModel
 from graph_dr.ops.colab_runner import load_configs
@@ -41,7 +42,96 @@ from graph_dr.ops.manifests import assert_no_quarantined
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
-from render_vessel_graphs import GRADE_NAMES, _ensure_rclone_exe, _fetch_assets_locally, _pick_samples, _rclone_copy
+from render_vessel_graphs import (
+    GRADE_NAMES,
+    _ensure_rclone_exe,
+    _fetch_assets_locally,
+    _load_graph_chunk,
+    _pick_samples,
+    _rclone_copy,
+)
+
+
+def _has_rclone() -> bool:
+    try:
+        _ensure_rclone_exe()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _pick_samples_with_shards(df: pd.DataFrame) -> list[dict]:
+    """Use `_pick_samples` and enrich with `source_kind`, `shard_path`, `shard_index` if present."""
+    samples = _pick_samples(df)
+    for s in samples:
+        row = df.iloc[s["row_idx"]]
+        s["source_kind"] = str(row.get("source_kind", ""))
+        s["shard_path"] = None if pd.isna(row.get("shard_path")) else str(row.get("shard_path"))
+        s["shard_index"] = int(row["shard_index"]) if ("shard_index" in row and pd.notna(row["shard_index"])) else -1
+    return samples
+
+
+def _fetch_assets_from_drive(
+    samples: list[dict],
+    work_dir: Path,
+    drive_root: Path,
+) -> tuple[dict, dict[str, np.ndarray]]:
+    """Direct filesystem / `shutil.copy2` asset loader for mounted Drive on Colab (no rclone)."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    img_dir = work_dir / "images"
+    pt_dir = work_dir / "graphs"
+    shard_cache = work_dir / "tmp_shards"
+    img_dir.mkdir(exist_ok=True)
+    pt_dir.mkdir(exist_ok=True)
+
+    chunks_needed = sorted({s["chunk_id"] for s in samples})
+    graph_lookup: dict = {}
+    for cid in chunks_needed:
+        cname = f"graphs_chunk_{cid:04d}.pt"
+        local_pt = pt_dir / cname
+        if not local_pt.exists():
+            src_pt = drive_root / "cache" / "graphs" / cname
+            print(f"[drive] Copying {src_pt} -> {local_pt}...")
+            retry_io(lambda s=src_pt, d=local_pt: shutil.copy2(str(s), str(d)))
+        graph_lookup.update(_load_graph_chunk(local_pt))
+
+    images: dict[str, np.ndarray] = {}
+    shard_reader: ShardFrameReader | None = None
+    try:
+        for s in samples:
+            iid = s["image_id"]
+            cached_rgb = img_dir / f"{iid}_512.png"
+            if cached_rgb.exists():
+                bgr = cv2.imread(str(cached_rgb))
+                images[iid] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                continue
+
+            prep_cand = drive_root / "cache" / "preprocessed" / f"{iid}.png"
+            if prep_cand.exists():
+                raw_bgr = retry_io(lambda p=prep_cand: cv2.imread(str(p)))
+                rgb = cv2.cvtColor(cv2.resize(raw_bgr, (512, 512), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+                cv2.imwrite(str(cached_rgb), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                images[iid] = rgb
+            elif s.get("raw_path") and Path(s["raw_path"]).exists():
+                raw_p = Path(s["raw_path"])
+                raw_bgr = retry_io(lambda p=raw_p: cv2.imread(str(p)))
+                prep_bgr = preprocess_array(raw_bgr, is_preprocessed=False, image_size=512)
+                cv2.imwrite(str(cached_rgb), prep_bgr)
+                images[iid] = cv2.cvtColor(prep_bgr, cv2.COLOR_BGR2RGB)
+            elif s.get("source_kind") == "crop_npy_shard" and s.get("shard_path"):
+                if shard_reader is None:
+                    shard_reader = ShardFrameReader(shard_cache, max_cached_shards=2)
+                rgb01 = shard_reader.read_frame_rgb01(s["shard_path"], s["shard_index"], pin=False)
+                rgb = np.clip(rgb01 * 255.0 + 0.5, 0, 255).astype(np.uint8)
+                cv2.imwrite(str(cached_rgb), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                images[iid] = rgb
+            else:
+                raise FileNotFoundError(f"Could not locate image asset on Drive for sample {s}")
+    finally:
+        if shard_reader is not None:
+            shard_reader.close()
+
+    return graph_lookup, images
 
 
 def render_c5_three_panel(
@@ -191,40 +281,94 @@ def render_c5_three_panel(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Render 3-panel C5 explainability visualizations.")
-    parser.add_argument("--ckpt", type=Path, default=None, help="Local best.pt path (pulls from Drive if omitted)")
+    parser.add_argument("--ckpt", type=Path, default=None, help="Local best.pt path (auto-loaded from Drive/rclone if omitted)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--remote", default="gdrive2")
+    parser.add_argument(
+        "--drive-root",
+        type=Path,
+        default=None,
+        help="Mounted Drive GraphDR root (defaults to /content/drive/MyDrive/GraphDR if it exists and rclone is absent)",
+    )
     parser.add_argument("--config", default="configs/experiments_v2.yaml")
-    parser.add_argument("--out-dir", type=Path, default=_REPO_ROOT / "results" / "diagnostics" / "c5_explanations")
+    parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--work-dir", type=Path, default=_REPO_ROOT / "results" / "tmp_graph_preview")
     parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--skip-upload", action="store_true")
     args = parser.parse_args()
 
-    rclone_exe = _ensure_rclone_exe() if (not args.skip_upload or args.ckpt is None or not (args.work_dir / "master_manifest.parquet").exists()) else None
+    colab_drive = Path("/content/drive/MyDrive/GraphDR")
+    if args.drive_root is not None:
+        drive_root: Path | None = Path(args.drive_root)
+    elif not _has_rclone() and colab_drive.exists():
+        drive_root = colab_drive
+    else:
+        drive_root = None
+
+    use_drive_fs = drive_root is not None
+    out_dir = (
+        Path(args.out_dir)
+        if args.out_dir is not None
+        else (
+            drive_root / "results" / "diagnostics" / "c5_explanations"
+            if use_drive_fs and drive_root is not None
+            else _REPO_ROOT / "results" / "diagnostics" / "c5_explanations"
+        )
+    )
+
     args.work_dir.mkdir(parents=True, exist_ok=True)
-
     manifest_p = args.work_dir / "master_manifest.parquet"
-    if not manifest_p.exists():
-        print(f"[rclone] Pulling master_manifest.parquet from {args.remote}:GraphDR/manifests/...")
-        _rclone_copy(rclone_exe, f"{args.remote}:GraphDR/manifests/master_manifest.parquet", str(args.work_dir))
 
-    ckpt_p = args.ckpt
-    if ckpt_p is None:
-        ckpt_dir = args.work_dir / f"c5_seed{args.seed}"
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        ckpt_p = ckpt_dir / "best.pt"
-        if not ckpt_p.exists():
-            drive_ckpt = f"{args.remote}:GraphDR/checkpoints/C5_dinov2_coupled_gat/seed_{args.seed}/best.pt"
-            print(f"[rclone] Pulling {drive_ckpt}...")
-            _rclone_copy(rclone_exe, drive_ckpt, str(ckpt_dir))
+    if use_drive_fs and drive_root is not None:
+        rclone_exe = None
+        if not manifest_p.exists():
+            src_manifest = drive_root / "manifests" / "master_manifest.parquet"
+            print(f"[drive] Copying {src_manifest} -> {manifest_p}...")
+            retry_io(lambda: shutil.copy2(str(src_manifest), str(manifest_p)))
 
-    df = pd.read_parquet(manifest_p)
-    assert_no_quarantined(df, context="render_c5_explanations")
-    samples = _pick_samples(df)
-    graph_lookup, images = _fetch_assets_locally(samples, args.work_dir, args.remote, rclone_exe)
+        ckpt_p = args.ckpt
+        if ckpt_p is None:
+            ckpt_dir = args.work_dir / f"c5_seed{args.seed}"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            ckpt_p = ckpt_dir / "best.pt"
+            if not ckpt_p.exists():
+                src_ckpt = drive_root / "checkpoints" / "C5_dinov2_coupled_gat" / f"seed_{args.seed}" / "best.pt"
+                print(f"[drive] Copying {src_ckpt} -> {ckpt_p}...")
+                retry_io(lambda: shutil.copy2(str(src_ckpt), str(ckpt_p)))
 
-    cfg = load_configs(experiments_config_path=args.config)
+        df = pd.read_parquet(manifest_p)
+        assert_no_quarantined(df, context="render_c5_explanations")
+        samples = _pick_samples_with_shards(df)
+        graph_lookup, images = _fetch_assets_from_drive(samples, args.work_dir, drive_root)
+    else:
+        rclone_exe = (
+            _ensure_rclone_exe()
+            if (not args.skip_upload or args.ckpt is None or not manifest_p.exists())
+            else None
+        )
+        if not manifest_p.exists():
+            print(f"[rclone] Pulling master_manifest.parquet from {args.remote}:GraphDR/manifests/...")
+            _rclone_copy(rclone_exe, f"{args.remote}:GraphDR/manifests/master_manifest.parquet", str(args.work_dir))
+
+        ckpt_p = args.ckpt
+        if ckpt_p is None:
+            ckpt_dir = args.work_dir / f"c5_seed{args.seed}"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            ckpt_p = ckpt_dir / "best.pt"
+            if not ckpt_p.exists():
+                drive_ckpt = f"{args.remote}:GraphDR/checkpoints/C5_dinov2_coupled_gat/seed_{args.seed}/best.pt"
+                print(f"[rclone] Pulling {drive_ckpt}...")
+                _rclone_copy(rclone_exe, drive_ckpt, str(ckpt_dir))
+
+        df = pd.read_parquet(manifest_p)
+        assert_no_quarantined(df, context="render_c5_explanations")
+        samples = _pick_samples(df)
+        graph_lookup, images = _fetch_assets_locally(samples, args.work_dir, args.remote, rclone_exe)
+
+    cfg_path = Path(args.config)
+    if not cfg_path.is_absolute() and not cfg_path.exists():
+        cfg_path = _REPO_ROOT / args.config
+    cfg = load_configs(experiments_config_path=str(cfg_path))
     ab_cfg = cfg["experiments"]["ablations"]["C5_dinov2_coupled_gat"]
     sem_cfg = {**cfg["experiments"]["semantic_stream"], **ab_cfg.get("semantic_overrides", {})}
     vg_cfg = cfg["experiments"]["vessel_graph"]
@@ -255,11 +399,13 @@ def main() -> None:
     saved_pngs: list[Path] = []
     for s in samples:
         iid = s["image_id"]
-        out_png = args.out_dir / f"c5_explain_grade{s['grade']}_{iid}.png"
+        out_png = out_dir / f"c5_explain_grade{s['grade']}_{iid}.png"
         render_c5_three_panel(s, images[iid], graph_lookup[iid], model, out_png, device)
         saved_pngs.append(out_png)
 
-    if not args.skip_upload:
+    if use_drive_fs:
+        print(f"[drive] Saved {len(saved_pngs)} PNGs directly to {out_dir}")
+    elif not args.skip_upload:
         drive_dst = f"{args.remote}:GraphDR/results/diagnostics/c5_explanations"
         print(f"[rclone] Uploading {len(saved_pngs)} PNGs -> {drive_dst}/")
         for p in saved_pngs:
