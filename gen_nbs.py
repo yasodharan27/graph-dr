@@ -1,4 +1,4 @@
-"""Generate thin 2-cell Colab launcher notebooks (03 & 04) cleanly without touching 00-02 or 05."""
+"""Generate thin 2-cell Colab launcher notebooks (03, 03b, 04) cleanly without touching 00-02 or 05."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ _REPO_ROOT = Path(__file__).resolve().parent
 _NB_DIR = _REPO_ROOT / "notebooks"
 
 
-def _bootstrap_cell(hf_login: bool, dispatch_lines: list[str]) -> list[str]:
+def _bootstrap_cell(hf_login: bool, dispatch_lines: list[str], need_gpu_expr: str | None = None) -> list[str]:
+    gpu_expr = need_gpu_expr or '(True and RUN_ACTION != "status" and not (RUN_ACTION == "continue_run" and globals().get("ABLATION") == "A3_gat_only"))'
     return [
         "# ==== BOOTSTRAP: mount Drive, pull yasodharan27/graph-dr, install deps, init ====\n",
         "import os, sys, subprocess\n",
@@ -45,7 +46,7 @@ def _bootstrap_cell(hf_login: bool, dispatch_lines: list[str]) -> list[str]:
         "    sys.path.insert(0, src_path)\n",
         "\n",
         "from graph_dr.ops.colab_runner import init, run_stage_with_logging\n",
-        f'cfg, paths = init(ACCOUNT_LABEL, need_gpu=(True and RUN_ACTION != "status" and not (RUN_ACTION == "continue_run" and globals().get("ABLATION") == "A3_gat_only")), hf_login={hf_login}, experiments_config_path=globals().get("CONFIG_PATH"))\n',
+        f'cfg, paths = init(ACCOUNT_LABEL, need_gpu={gpu_expr}, hf_login={hf_login}, experiments_config_path=globals().get("CONFIG_PATH"))\n',
         "\n",
         "# ==== DISPATCH ====\n",
         *dispatch_lines,
@@ -143,9 +144,39 @@ def generate_notebooks() -> list[Path]:
         ),
     )
 
+    nb03b = _make_nb(
+        [
+            "# ==== CELL 1: SESSION SETTINGS (5-FOLD CV OPTION A) ====\n",
+            'ACCOUNT_LABEL = "acc1"\n',
+            'RUN_MODE = "status"  # "status" | "build_splits" | "train" | "eval"\n',
+            'CONFIG_PATH = "configs/experiments_kfold5.yaml"\n',
+            'ABLATION_ALLOWLIST = ["C5_dinov2_coupled_gat"]  # ["C5_dinov2_coupled_gat"] | ["C5_dinov2_coupled_gat", "C1_convnext"]\n',
+            "FOLD_ALLOWLIST = [0, 1, 2, 3, 4]  # e.g. [0] or all [0, 1, 2, 3, 4]\n",
+            "RUN_TTA = True\n",
+        ],
+        _bootstrap_cell(
+            hf_login=False,
+            need_gpu_expr='(RUN_MODE in ("train", "eval"))',
+            dispatch_lines=[
+                "from graph_dr.kfold_eval import run_kfold_stage\n",
+                "\n",
+                '_allow = globals().get("ABLATION_ALLOWLIST")\n',
+                '_folds = globals().get("FOLD_ALLOWLIST", [0, 1, 2, 3, 4])\n',
+                '_tta = bool(globals().get("RUN_TTA", True))\n',
+                'if RUN_MODE == "status":\n',
+                '    run_kfold_stage(cfg, paths, run_mode="status", ablation_allowlist=_allow, fold_allowlist=_folds, run_tta=_tta)\n',
+                "else:\n",
+                "    run_stage_with_logging(\n",
+                '        "03b_kfold5",\n',
+                "        lambda: run_kfold_stage(cfg, paths, run_mode=RUN_MODE, ablation_allowlist=_allow, fold_allowlist=_folds, run_tta=_tta),\n",
+                "        paths,\n",
+                "    )\n",
+            ],
+        ),
+    )
+
     outputs = [
-        (_NB_DIR / "03_train_ablations.ipynb", nb03),
-        (_NB_DIR / "04_calibrate_and_eval.ipynb", nb04),
+        (_NB_DIR / "03b_kfold5_train_and_eval.ipynb", nb03b),
     ]
     written: list[Path] = []
     for path, nb in outputs:

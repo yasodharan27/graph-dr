@@ -12,6 +12,7 @@ Features:
 from __future__ import annotations
 
 import csv
+import json
 import os
 import random
 import shutil
@@ -25,6 +26,7 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset, Subset
 
+from graph_dr.data.kfold import load_fold_manifests
 from graph_dr.data.transforms import augment_rgb_and_graph
 from graph_dr.eval.metrics import compute_dr_metrics
 from graph_dr.frontend.preprocess import ShardFrameReader, retry_io
@@ -373,8 +375,10 @@ def train_one_run(
     use_stub: bool = False,
     max_epochs: int | None = None,
     max_steps_per_epoch: int | None = None,
+    fold_id: int | None = None,
+    kfold_splits_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Full resumable training run for one `(ablation, seed)` pair."""
+    """Full resumable training run for one `(ablation, seed)` or K-fold `(ablation, fold_id)` pair."""
     set_seed(seed)
     exp = cfg["experiments"]
     ab_cfg, sem_cfg, tr_cfg = _resolve_ablation_cfg(cfg, ablation)
@@ -385,8 +389,14 @@ def train_one_run(
 
     if train_df is None or val_df is None:
         m_path = paths.master_manifest_path
-        train_df = load_manifest(m_path, datasets=exp["datasets"]["train_sources"], splits=["train"], caller_context="train")
-        val_df = load_manifest(m_path, datasets=exp["datasets"]["train_sources"], splits=["val"], caller_context="val")
+        if fold_id is not None:
+            splits_p = Path(kfold_splits_path) if kfold_splits_path else (Path(paths.manifests) / exp.get("kfold_splits_filename", "kfold5_splits.parquet"))
+            train_df, val_df = load_fold_manifests(
+                m_path, splits_p, fold_id=int(fold_id), n_splits=int(exp.get("n_folds", 5))
+            )
+        else:
+            train_df = load_manifest(m_path, datasets=exp["datasets"]["train_sources"], splits=["train"], caller_context="train")
+            val_df = load_manifest(m_path, datasets=exp["datasets"]["train_sources"], splits=["val"], caller_context="val")
 
     assert_no_quarantined(train_df, context="train")
     assert_no_quarantined(val_df, context="val")
@@ -435,7 +445,9 @@ def train_one_run(
     val_loaders = {}
     for name, df_sub in (("aptos2019", aptos_val_df), ("eyepacs", eyepacs_val_df)):
         if not df_sub.empty:
-            ds_sub = GraphDRDataset(df_sub, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader, use_images=use_images, pin_shards=True)
+            # In K-fold mode, EyePACS val rows span all 36 shards; pin only APTOS (~4 shards) so disk stays bounded
+            pin_val = True if fold_id is None else (name == "aptos2019")
+            ds_sub = GraphDRDataset(df_sub, paths.preprocessed_cache, graph_lookup, img_size=img_size, shard_reader=shard_reader, use_images=use_images, pin_shards=pin_val)
             val_loaders[name] = DataLoader(ds_sub, batch_size=bs, shuffle=False, num_workers=nw, collate_fn=collate_graph_dr_batch)
 
     model = build_model_from_config(cfg, ablation, use_stub=use_stub).to(device)
@@ -487,7 +499,16 @@ def train_one_run(
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=2)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
-    ckpt_dir = Path(paths.checkpoints) / ablation / f"seed_{seed}"
+    if fold_id is not None:
+        ckpt_dir = Path(paths.drive_root) / "checkpoints_kfold5" / ablation / f"fold_{int(fold_id)}"
+        metrics_csv = ckpt_dir / f"metrics_{ablation}_fold{int(fold_id)}.csv"
+        run_tag = f"{ablation} fold={int(fold_id)} seed={seed}"
+        stage_label = "03b_kfold5"
+    else:
+        ckpt_dir = Path(paths.checkpoints) / ablation / f"seed_{seed}"
+        metrics_csv = Path(paths.logs) / f"metrics_{ablation}_seed{seed}.csv"
+        run_tag = f"{ablation} seed={seed}"
+        stage_label = "03_train_A1_to_A4"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     last_ckpt = ckpt_dir / "last.pt"
     best_ckpt = ckpt_dir / "best.pt"
@@ -524,7 +545,6 @@ def train_one_run(
     ratio_e = int(exp["datasets"]["joint_sampling_ratio"]["eyepacs"])
     patience = int(tr_cfg["early_stopping_patience"])
 
-    metrics_csv = Path(paths.logs) / f"metrics_{ablation}_seed{seed}.csv"
     metrics_csv.parent.mkdir(parents=True, exist_ok=True)
     if not metrics_csv.exists():
         with open(metrics_csv, "w", newline="", encoding="utf-8") as fh:
@@ -670,12 +690,12 @@ def train_one_run(
         with open(metrics_csv, "a", newline="", encoding="utf-8") as fh:
             csv.writer(fh).writerow([epoch + 1, f"{avg_loss:.4f}", f"{ap_qwk:.4f}", f"{ep_qwk:.4f}", f"{mean_val_qwk:.4f}", f"{ep_sec:.1f}", f"{data_wait_s:.1f}", f"{fwd_bwd_s:.1f}", f"{val_s:.1f}", shard_copies, f"{peak_vram:.2f}"])
 
-        print(f"[train] {ablation} seed={seed} epoch={epoch+1}/{total_epochs} loss={avg_loss:.4f} val_qwk={mean_val_qwk:.4f} best={best_qwk:.4f} | {ep_sec:.1f}s (data={data_wait_s:.1f}s fwd={fwd_bwd_s:.1f}s val={val_s:.1f}s copies={shard_copies})", flush=True)
+        print(f"[train] {run_tag} epoch={epoch+1}/{total_epochs} loss={avg_loss:.4f} val_qwk={mean_val_qwk:.4f} best={best_qwk:.4f} | {ep_sec:.1f}s (data={data_wait_s:.1f}s fwd={fwd_bwd_s:.1f}s val={val_s:.1f}s copies={shard_copies})", flush=True)
         write_status_files(
             paths.logs,
-            "03_train_A1_to_A4",
+            stage_label,
             locks_dir=paths.locks,
-            extra_lines=[f"- Job `{ablation}` seed={seed} epoch={epoch+1}/{total_epochs} val_qwk={mean_val_qwk:.4f} best={best_qwk:.4f}"],
+            extra_lines=[f"- Job `{run_tag}` epoch={epoch+1}/{total_epochs} val_qwk={mean_val_qwk:.4f} best={best_qwk:.4f}"],
         )
 
         if heartbeat_fn is not None:
@@ -685,8 +705,11 @@ def train_one_run(
             print(f"[train] Early stopping at epoch {epoch+1}.")
             break
 
-    done_marker.write_text(f'{{"ablation": "{ablation}", "seed": {seed}, "best_qwk": {best_qwk:.6f}}}', encoding="utf-8")
-    return {"ablation": ablation, "seed": seed, "best_qwk": best_qwk, "best_ckpt": str(best_ckpt)}
+    done_payload = {"ablation": ablation, "seed": seed, "best_qwk": round(best_qwk, 6)}
+    if fold_id is not None:
+        done_payload["fold_id"] = int(fold_id)
+    done_marker.write_text(json.dumps(done_payload), encoding="utf-8")
+    return {"ablation": ablation, "fold_id": fold_id, "seed": seed, "best_qwk": best_qwk, "best_ckpt": str(best_ckpt)}
 
 
 def build_ablation_jobs(
@@ -786,3 +809,70 @@ def run_ablation_stage(
         "seed_stage": seed_stage,
         "ablation_allowlist": list(ablation_allowlist) if ablation_allowlist is not None else None,
     }
+
+
+def build_kfold_jobs(
+    cfg: dict[str, Any],
+    ablation_allowlist: list[str] | tuple[str, ...] | None = None,
+    fold_allowlist: list[int] | tuple[int, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Build isolated K-fold jobs (`kfold5_<ablation>_f<k>`) across allowed ablations and folds."""
+    exp = cfg["experiments"]
+    available = list(exp["ablations"].keys())
+    if ablation_allowlist is not None:
+        allow_set = {str(a) for a in ablation_allowlist}
+        unknown = sorted(allow_set - set(available))
+        if unknown:
+            raise ValueError(f"Unknown ablations in allowlist {unknown}; available={available}")
+        ablations = [ab for ab in available if ab in allow_set]
+    else:
+        ablations = available
+
+    n_folds = int(exp.get("n_folds", 5))
+    if fold_allowlist is not None:
+        folds = [int(k) for k in fold_allowlist]
+        for k in folds:
+            if k < 0 or k >= n_folds:
+                raise ValueError(f"Invalid fold_id={k}; expected 0..{n_folds-1}")
+    else:
+        folds = list(range(n_folds))
+
+    seed = int(exp.get("seed", exp.get("seeds", [42])[0]))
+    return [
+        {"id": f"kfold5_{ab}_f{k}", "ablation": ab, "fold_id": k, "seed": seed}
+        for ab in ablations
+        for k in folds
+    ]
+
+
+def run_kfold_train_queue(
+    cfg: dict[str, Any],
+    paths: GraphDRPaths,
+    run_action: str = "continue_next",
+    ablation_allowlist: list[str] | tuple[str, ...] | None = None,
+    fold_allowlist: list[int] | tuple[int, ...] | None = None,
+    kfold_splits_path: str | Path | None = None,
+    use_stub: bool = False,
+) -> list[dict[str, Any]]:
+    """Run or inspect parallel 5-fold CV jobs with isolated `locks/kfold5_*` & `checkpoints_kfold5/`."""
+    jobs = build_kfold_jobs(cfg, ablation_allowlist=ablation_allowlist, fold_allowlist=fold_allowlist)
+    stale_min = float(cfg["paths"].get("ops", {}).get("stale_lock_minutes", 15))
+    return run_job_queue(
+        jobs=jobs,
+        locks_dir=paths.locks,
+        run_action=run_action,
+        worker_fn=lambda j, hb: train_one_run(
+            cfg,
+            paths,
+            j["ablation"],
+            int(j["seed"]),
+            heartbeat_fn=hb,
+            use_stub=use_stub,
+            fold_id=int(j["fold_id"]),
+            kfold_splits_path=kfold_splits_path,
+        ),
+        is_done_fn=lambda j: (
+            Path(paths.drive_root) / "checkpoints_kfold5" / j["ablation"] / f"fold_{j['fold_id']}" / "DONE.json"
+        ).exists(),
+        stale_minutes=stale_min,
+    )

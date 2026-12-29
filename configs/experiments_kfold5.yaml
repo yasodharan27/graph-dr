@@ -1,0 +1,110 @@
+# GraphDR 5-Fold Patient-Grouped Cross-Validation Config (Option A)
+# Mirrors configs/experiments_v2.yaml hyperparameters exactly; keeps v2 files/checkpoints untouched.
+
+n_folds: 5
+kfold_splits_filename: "kfold5_splits.parquet"
+seeds: [42]
+seed: 42
+
+datasets:
+  train_sources: ["aptos2019", "eyepacs"]
+  joint_sampling_ratio:
+    aptos2019: 1
+    eyepacs: 2
+  quarantined: ["messidor2"]   # NEVER loaded in training, validation, calibration, or OOF eval
+  external_val: ["ddr", "idrid"]
+
+preprocessing:
+  gamma: 1.2
+  clahe_clip_limit: 2.0
+  clahe_tile_grid: [8, 8]
+  crop_grey_threshold: 12
+  crop_lit_fraction: 0.02
+  crop_min_box_fraction: 0.10
+  image_size: 512
+
+vessel_graph:
+  binarize_threshold: 0.4196
+  min_object_size: 32
+  chunk_size: 1000
+  branching_radius_px: 32.0
+  node_in_dim: 6
+  edge_in_dim: 5
+  graph_embed_dim: 256
+
+semantic_stream:
+  arch: "convnext_tiny"
+  backbone: "convnext_tiny"
+  pretrained: true
+  img_size: 512
+  grad_checkpointing: false
+  embed_dim: 256
+
+phase_at:
+  enabled_for: []
+  epsilon: 0.08
+  steps: 1
+  step_size: 0.08
+  clean_loss_weight: 0.5
+
+training:
+  num_grades: 5
+  num_thresholds: 4
+  batch_size: 8
+  grad_accum_steps: 4          # effective batch size = 32
+  amp_dtype: "float16"
+  epochs: 35
+  warmup_epochs: 2
+  lr_scheduler: "cosine"
+  lr_backbone: 1.0e-4
+  lr_head_and_graph: 3.0e-4
+  weight_decay: 0.05
+  exempt_1d_decay: true
+  early_stopping_patience: 8
+  augment: true
+  num_workers: 2
+  corn_class_weights: [0.6456, 1.8421, 1.1954, 2.8293, 2.5958]
+
+ablations:
+  C5_dinov2_coupled_gat:
+    use_semantic: true
+    use_phase_at: false
+    use_graph: true
+    arch: "dinov2_coupled_gat"
+    uses_spatial_coords: true
+    description: "DINOv2 ViT-S/14 reg4 (518x518) + Inline LoRA + Spatial Vessel Alignment + Top-32 Lesion GATv2 + CORN"
+    semantic_overrides:
+      arch: "dinov2_coupled_gat"
+      backbone: "vit_small_patch14_reg4_dinov2.lvd142m"
+      pretrained: true
+      img_size: 512
+      backbone_img_size: 518
+      grad_checkpointing: true
+      lora_r: 8
+      lora_alpha: 16
+      lora_dropout: 0.05
+      unfreeze_last_blocks: 4
+      top_k_lesions: 32
+      knn_vessel: 4
+      node_hidden_dim: 192
+      gat_heads: 4
+      gat_layers: 2
+      embed_dim: 256
+    training_overrides:
+      batch_size: 8
+      grad_accum_steps: 4
+      lr_backbone: 5.0e-5
+      lr_head_and_graph: 3.0e-4
+      weight_decay: 1.0e-2
+      epochs: 35
+      early_stopping_patience: 8
+  C1_convnext:
+    use_semantic: true
+    use_phase_at: false
+    use_graph: false
+    description: "ConvNeXt-Tiny (512x512) + CORN head (paired 5-fold baseline)"
+  C3_convnext_gat:
+    use_semantic: true
+    use_phase_at: false
+    use_graph: true
+    description: "Optional ConvNeXt-Tiny (512x512) + Vessel GATv2 + Fusion + CORN (off by default allowlist)"

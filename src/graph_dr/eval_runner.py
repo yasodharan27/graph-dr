@@ -19,6 +19,7 @@ from torch.utils.data import DataLoader
 from graph_dr.certification.ltt_gate import ScoreScaler, apply_gate, select_threshold, threshold_grid, validity_check
 from graph_dr.certification.mondrian import evaluate_marginal_vs_mondrian, filter_allowed_quality_tiers, make_subgroup_keys
 from graph_dr.certification.ordinal_cp import conformal_quantile, evaluate_ocp, mondrian_ocp, ocp_nonconformity_scores
+from graph_dr.data.kfold import load_kfold_eval_manifest
 from graph_dr.data.transforms import transform_graph_coords_tensor
 from graph_dr.ensemble_eval import decode_probs_raw05, evaluate_ensemble_and_certify
 from graph_dr.eval.metrics import compute_dr_metrics
@@ -131,17 +132,25 @@ def infer_and_save_npz(
     shard_reader: ShardFrameReader | None = None,
     graph_norm_stats: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     tta_views: int = 1,
+    fold_id: int | None = None,
+    kfold_splits_path: str | Path | None = None,
 ) -> Path:
-    """Run frozen inference (`tta_views` 1 or 4) on val/external sets and save logits/probs/embeddings to `GraphDR/results/`."""
+    """Run frozen inference (`tta_views` 1 or 4) on val/external sets and save logits/probs/embeddings."""
     t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
 
-    ckpt_path = Path(paths.checkpoints) / ablation / f"seed_{seed}" / "best.pt"
+    if allow_messidor2_final_once and fold_id is not None:
+        raise ValueError("fold_id cannot be combined with allow_messidor2_final_once.")
+
+    exp = cfg["experiments"]
+    if fold_id is not None:
+        ckpt_path = Path(paths.drive_root) / "checkpoints_kfold5" / ablation / f"fold_{int(fold_id)}" / "best.pt"
+    else:
+        ckpt_path = Path(paths.checkpoints) / ablation / f"seed_{seed}" / "best.pt"
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Missing best checkpoint: {ckpt_path}")
 
-    exp = cfg["experiments"]
     ab_cfg, sem_cfg, tr_cfg = _resolve_ablation_cfg(cfg, ablation)
     if ab_cfg["use_graph"] and graph_lookup is None:
         local_g_dir = str(Path(paths.local_root) / "local_graphs")
@@ -153,40 +162,49 @@ def infer_and_save_npz(
     state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     model.load_state_dict(state["model"])
 
+    if fold_id is not None:
+        splits_p = Path(kfold_splits_path) if kfold_splits_path else (Path(paths.manifests) / exp.get("kfold_splits_filename", "kfold5_splits.parquet"))
+        fold_train_df, df = load_kfold_eval_manifest(
+            paths.master_manifest_path,
+            splits_p,
+            fold_id=int(fold_id),
+            n_splits=int(exp.get("n_folds", 5)),
+        )
+    else:
+        datasets_to_eval = ["aptos2019", "eyepacs", "ddr", "idrid"]
+        splits_to_eval = ["val", "test"]
+        caller_ctx = "eval"
+        if allow_messidor2_final_once:
+            datasets_to_eval = ["messidor2"]
+            splits_to_eval = ["quarantined_test"]
+            caller_ctx = "messidor2_final_once"
+        df = load_manifest(
+            paths.master_manifest_path,
+            datasets=datasets_to_eval,
+            splits=splits_to_eval,
+            allow_quarantined=allow_messidor2_final_once,
+            caller_context=caller_ctx,
+        )
+        if allow_messidor2_final_once and "adjudicated_gradable" in df.columns:
+            df = df[df["adjudicated_gradable"] != 0].reset_index(drop=True)
+        fold_train_df = None
+
     if model.graph_encoder is not None and graph_lookup:
         if graph_norm_stats is None:
-            train_df = load_manifest(
-                paths.master_manifest_path,
-                datasets=exp["datasets"]["train_sources"],
-                splits=["train"],
-                caller_context="eval_graph_norm",
-            )
+            if fold_train_df is None:
+                fold_train_df = load_manifest(
+                    paths.master_manifest_path,
+                    datasets=exp["datasets"]["train_sources"],
+                    splits=["train"],
+                    caller_context="eval_graph_norm",
+                )
             graph_norm_stats = compute_train_graph_norm_stats(
-                graph_lookup, train_df["image_id"].astype(str).tolist()
+                graph_lookup, fold_train_df["image_id"].astype(str).tolist()
             )
         nm, ns, em, es = graph_norm_stats
         model.graph_encoder.set_norm_stats(nm, ns, em, es)
 
     model.eval()
-
-    datasets_to_eval = ["aptos2019", "eyepacs", "ddr", "idrid"]
-    splits_to_eval = ["val", "test"]
-    caller_ctx = "eval"
-
-    if allow_messidor2_final_once:
-        datasets_to_eval = ["messidor2"]
-        splits_to_eval = ["quarantined_test"]
-        caller_ctx = "messidor2_final_once"
-
-    df = load_manifest(
-        paths.master_manifest_path,
-        datasets=datasets_to_eval,
-        splits=splits_to_eval,
-        allow_quarantined=allow_messidor2_final_once,
-        caller_context=caller_ctx,
-    )
-    if allow_messidor2_final_once and "adjudicated_gradable" in df.columns:
-        df = df[df["adjudicated_gradable"] != 0].reset_index(drop=True)
 
     img_size = int(sem_cfg.get("img_size", 224))
     use_images = bool(ab_cfg["use_semantic"])
@@ -205,7 +223,7 @@ def infer_and_save_npz(
             ddr_tar_path=paths.ddr_tar_path,
             local_ddr_raw=paths.local_ddr_raw,
         )
-        if shard_reader is not None and "source_kind" in df.columns and "shard_path" in df.columns:
+        if fold_id is None and shard_reader is not None and "source_kind" in df.columns and "shard_path" in df.columns:
             for sp in sorted(df[df["source_kind"].astype(str) == "crop_npy_shard"]["shard_path"].dropna().unique()):
                 shard_reader._get_shard_array(str(sp), pin=True)
 
@@ -216,7 +234,8 @@ def infer_and_save_npz(
         img_size=img_size,
         shard_reader=shard_reader,
         use_images=use_images,
-        pin_shards=True,
+        pin_shards=(fold_id is None),
+        pin_datasets=("aptos2019",) if fold_id is not None else (),
     )
     nw = 0 if len(df) < 256 else min(2, int(exp["training"].get("num_workers", 2)))
     loader = DataLoader(
@@ -295,10 +314,22 @@ def infer_and_save_npz(
 
     if allow_messidor2_final_once:
         suffix = "messidor2_final_once_tta4" if n_views == 4 else "messidor2_final_once"
+        out_path = Path(paths.results) / f"{ablation}_seed{seed}_{suffix}.npz"
+    elif fold_id is not None:
+        suffix = "tta4" if n_views == 4 else "eval"
+        out_path = Path(paths.results) / "kfold5" / "preds" / f"{ablation}_fold{int(fold_id)}_{suffix}.npz"
     else:
         suffix = "tta4" if n_views == 4 else "eval"
-    out_path = Path(paths.results) / f"{ablation}_seed{seed}_{suffix}.npz"
+        out_path = Path(paths.results) / f"{ablation}_seed{seed}_{suffix}.npz"
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    extra_fields: dict[str, Any] = {}
+    if "patient_group" in df.columns:
+        extra_fields["patient_groups"] = df["patient_group"].fillna("unknown").astype(str).to_numpy()
+    elif "patient_id" in df.columns:
+        extra_fields["patient_groups"] = df["patient_id"].fillna("unknown").astype(str).to_numpy()
+    if fold_id is not None:
+        extra_fields["fold_id"] = np.int64(fold_id)
+
     np.savez(
         out_path,
         image_ids=df["image_id"].to_numpy(),
@@ -312,6 +343,7 @@ def infer_and_save_npz(
         splits=df["split"].to_numpy(),
         ddr_is_primary=ddr_is_primary,
         camera_family=camera_family,
+        **extra_fields,
     )
     print(f"[eval_runner] Saved {len(df)} predictions in {time.time() - t0:.1f}s -> {out_path}", flush=True)
     return out_path
